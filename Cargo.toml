@@ -1,0 +1,19 @@
+[package]
+name = "vlm-tool"
+version = "2.3.0"
+edition = "2024"
+description = "High-performance /var/log/messages coalescing and analysis tool"
+
+[dependencies]
+bzip2-rs = "0.1"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+flate2 = "1"
+memchr = "2"
+memmap2 = "0.9"
+rayon = "1"
+regex = "1"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
