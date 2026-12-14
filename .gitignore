@@ -80,4 +80,10 @@ INSTALL
 confg.h
 rpms/
 /config.h
-/vlm-tool-*.tar.gz
+# Keep Go module files tracked despite legacy *.mod* rules
+!go.mod
+!go.sum
+/vlm-tool
+/vlm-tool.exe
+/vlm-tool-*
+
