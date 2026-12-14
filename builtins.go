@@ -1,14 +1,8 @@
-#include <builtins.h>
-#include <stdio.h>
+package main
 
-/*
- *------------------------------------------------------------------------
- * Resist the urge to re-order these entries; order matters. For instance,
- * we want to match "read-only", before matching "only".
- *------------------------------------------------------------------------
- */
-
-char const * const	builtin_triggers[] =	{
+// builtinTriggers preserves the exact precedence order of the original vlm-tool
+// built-in rules (first match wins), with typos in the original patterns fixed.
+var builtinTriggers = []string{
 	"abnormal",
 	"abo?rt(d)?",
 	"addrconf[(].*",
@@ -16,7 +10,7 @@ char const * const	builtin_triggers[] =	{
 	"asked[[:space:]]fo",
 	"avc:.*denied",
 	"bcm5709",
-	"martian source.*",	/* Keep this before "bonding" 		 */
+	"martian source.*",
 	"blocked[[:space:]]for[[:space:]]more",
 	"badness.*",
 	"becomes",
@@ -24,7 +18,7 @@ char const * const	builtin_triggers[] =	{
 	"c-state",
 	"can't contact ldap server",
 	"call[[:space:]]trace:",
-	"certificate(s)",
+	"certificate(s)?",
 	"checker failed path",
 	"clocksource",
 	"conflict",
@@ -51,7 +45,7 @@ char const * const	builtin_triggers[] =	{
 	"/etc/sysconfig/network-scripts",
 	"eth([[:digit:].:])*",
 	"fail(ed(:.*)?|ure|ing|-?over)?",
-	"fenc(e,ing)",
+	"fenc(e|ing)",
 	"floating-point",
 	"fsck",
 	"general protection rip:",
@@ -69,17 +63,17 @@ char const * const	builtin_triggers[] =	{
 	"khash_super_prune_nolock",
 	"kill(ing)?",
 	"link",
-	"redhat.com",			/* Keep before 'linux version'	 */
+	"redhat.com",
 	"leap[[:space:]]*second",
-	"linux[[:space:]]version",	/* Keep after 'redhat.com'	 */
+	"linux[[:space:]]version",
 	"ll header:.*",
 	"lpfc",
 	"machine check events logged",
 	"mark as failed",
-	"(syste)?md(:|[[:digit:]]*|s.*)",	/* mdstat and systemd	 */
+	"(syste)?md(:|[[:digit:]]*|s.*)",
 	"mismatch(ed)?",
-	"remaining active paths:[[:space:]]*[[:digit:]]*",	/* Keep before 'multipathd'	 */
-	"multipathd",			/* after 'remaining active p..'  */
+	"remaining active paths:[[:space:]]*[[:digit:]]*",
+	"multipathd",
 	"netdev",
 	"nfs server.*",
 	"nfs:.*not[[:space:]]responding",
@@ -116,7 +110,7 @@ char const * const	builtin_triggers[] =	{
 	"selinux",
 	"setroubleshoot",
 	"signal([[:space:]]*[0-9]*)",
-	"snmpd.*Got trap from peer*",
+	"snmpd.*Got trap from peer.*",
 	"sysrq.*:",
 	"taints?",
 	"terminated",
@@ -130,5 +124,4 @@ char const * const	builtin_triggers[] =	{
 	"vfs:",
 	"warning(:.*)?",
 	"watchdog",
-	NULL
-};
+}
