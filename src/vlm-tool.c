@@ -1,969 +1,800 @@
-#define	_XOPEN_SOURCE
-#define	_GNU_SOURCE
+#define _XOPEN_SOURCE 700
+#define _GNU_SOURCE
 
+#ifdef HAVE_CONFIG_H
 #include <config.h>
+#endif
 
-#include <sys/types.h>
-#include <sys/stat.h>
-#include <fcntl.h>
+#ifndef VERSION
+#define VERSION "2.3.0-c"
+#endif
+
 #include <ctype.h>
+#include <dirent.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <getopt.h>
-#include <malloc.h>
-#if	HAVE_LIBPCRE
-#  include <pcreposix.h>
-#else /* !NOPE */
-#  include <regex.h>
-#endif /* !NOPE */
+#include <limits.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdatomic.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
-#include <dirent.h>
-#include <limits.h>
+#include <sys/stat.h>
+#include <sys/types.h>
 #include <time.h>
-#include <errno.h>
-#include <stdarg.h>
-#include <math.h>
+#include <unistd.h>
 
-#include <gcc-compat.h>
-#include <builtins.h>
-#include <pool.h>
-#include <xprintf.h>
-#include <x-funcs.h>
-#include <post-process.h>
-#include <utils.h>
+#include "ac.h"
+#include "arena.h"
+#include "builtins.h"
+#include "decompress.h"
+#include "gcc-compat.h"
+#include "hosts.h"
+#include "post-process.h"
+#include "stanzas.h"
+#include "timeparse.h"
+#include "vlm-tool.h"
+#include "x-funcs.h"
+#include "xprintf.h"
 
-#include <vlm-tool.h>
+#define SEC_PER_MINUTE (60UL)
+#define SEC_PER_HOUR   (SEC_PER_MINUTE * 60UL)
+#define SEC_PER_DAY    (SEC_PER_HOUR * 24UL)
 
-#ifndef	SHOW_IGNORED
-# define	SHOW_IGNORED	0
-#endif	/* SHOW_IGNORED */
-
-#define	SEC_PER_MINUTE	(60UL)
-#define	SEC_PER_HOUR	(SEC_PER_MINUTE * 60UL)
-#define	SEC_PER_DAY	(SEC_PER_HOUR * 24UL)
-
-typedef	struct	log_stats_s	{
-	unsigned long	read;
-	unsigned long	outside_window;
-	unsigned long	unvetted;
-	unsigned long	dropped;
-	unsigned long	flattened;
-	unsigned long	output;
-	unsigned long	poorly_formed;
+typedef struct log_stats_s {
+	unsigned long read;
+	unsigned long outside_window;
+	unsigned long unvetted;
+	unsigned long dropped;
+	unsigned long flattened;
+	unsigned long output;
+	unsigned long poorly_formed;
 } log_stats_t;
 
-typedef	struct	timekind_s	{
-	char const *	name;
-	size_t const	len;
-	size_t const	extra;
-	char const *	in;
-	char const *	out;
-} timekind_t;
+typedef struct file_result_s {
+	const char *filename;
+	size_t file_index;
+	entry_t *entries;
+	size_t count;
+	size_t cap;
+	arena_t arena;
+	host_table_t hosts;
+	log_stats_t stats;
+	uint64_t *trigger_hits;
+	int failed;
+} file_result_t;
 
-typedef	enum	timekind_e	{
-	TIMEKIND_USA	= 0,
-	TIMEKIND_ISO
-} timekind;
+typedef struct worker_ctx_s {
+	file_result_t *results;
+	size_t nfiles;
+	_Atomic size_t next_idx;
+} worker_ctx_t;
 
-static	timekind_t	timekinds[] =	{
-	[TIMEKIND_USA] =	{
-		"USA",	16,	0,
-		"%B%n%d%n%T%n",
-		"%b %d %T"
-	},
-	[TIMEKIND_ISO] =	{
-		"ISO",	33,	13,
-		"%Y-%m-%dT%H:%M:%S",
-		"%Y-%m-%dT%H:%M:%S%z"
-	},
-};
-static	size_t		Ntimekinds = sizeof( timekinds ) / sizeof( timekinds[0] );
+static const char *me = "vlm_tool";
+static unsigned nonfatal;
+static const char *thumb = "- ";
+static char *no_thumb;
+static size_t thumb_len;
+static unsigned list_triggers;
+static unsigned mark_entries;
+static unsigned load_builtin_rules = 1;
+static const char *ofile;
+static unsigned show_rules;
+static unsigned colorize;
+static ruleset_t triggers;
+static ruleset_t ignores;
+static int full_year;
+static unsigned debug;
+static int want_lineno;
+static log_stats_t log_stats;
+static unsigned do_stats;
+static time_t gap_threshold = 10 * 60;
+static unsigned do_gap;
+static timekind_t date_kind = TIMEKIND_USA;
+static const char *about;
+static time_t incident;
+static time_t window;
+static time_t delta_hours;
+static time_t future_cutoff;
+static int want_dump;
 
-static	char const *	me = "vlm_tool";
-static	unsigned	nonfatal;
-static	char const *	thumb = "- ";
-static	char *		no_thumb;
-static	unsigned	list_triggers;
-static	unsigned	mark_entries;
-static	unsigned	load_builtin_rules = 1;
-static	char const *	ofile;
-static	unsigned	show_rules;
-static	unsigned	colorize;
-static	pool_t *	triggers;
-static	int		year;
-unsigned		hosts_qty;
-static	unsigned	hostsPos;
-static	char * *	hosts;
-pool_t *		entries;
-static	size_t		entries_qty;
-static	entry_t * *	flat_entries;
-static	unsigned	debug;
-static	size_t		hlen;
-static	pool_t *	ignores;
-static	int		want_lineno;
-static	log_stats_t	log_stats;
-static	unsigned	do_stats;
-static	time_t		gap_threshold = 10 * 60;
-static	unsigned	do_gap;
-static	timekind	date_kind = TIMEKIND_USA;
-static	char const *	about;
-static	time_t		incident;
-static	time_t		window;
-static	time_t		delta_hours;
-static	int		want_dump;
-static	int		in_lineno;	/* Incoming linenumber		 */
-static	char const *	in_filename;	/* Filename being processes	 */
+static const char sgr_red[] = "\033[1;31;22;47m";
+static const char sgr_reset[] = "\033[0m";
 
-static char const	sgr_red[] =	{
-	"\033[1;31;22;47m"		/* Bright red text, dirty white bg */
-};
-static char const	sgr_reset[] =	{
-	"\033[0m"
-};
+static pthread_mutex_t stderr_lock = PTHREAD_MUTEX_INITIALIZER;
 
-static	void
-error_intro(
-	int const		e,	/* Errno in disguise		 */
-	char const * const	fmt,
-	...
-)
+static void
+error_msg(const char *fn, int lineno, int e, const char *fmt, ...)
 {
-	va_list		ap;
-
-	fprintf(
-		stderr,
-		"%s: File \"%s\", line %d: ",
-		me,
-		in_filename ? in_filename : "<unknown>",
-		in_lineno
-	);
-	va_start( ap, fmt );
-	vfprintf( stderr, fmt, ap );
-	va_end( ap );
-	if( e )	{
-		fprintf(
-			stderr,
-			"; %s (errno=%d)",
-			strerror( e ),
-			e
-		);
+	va_list ap;
+	pthread_mutex_lock(&stderr_lock);
+	fprintf(stderr, "%s: File \"%s\", line %d: ", me, fn ? fn : "<unknown>", lineno);
+	va_start(ap, fmt);
+	vfprintf(stderr, fmt, ap);
+	va_end(ap);
+	if (e) {
+		fprintf(stderr, "; %s (errno=%d)", strerror(e), e);
 	}
-	fprintf( stderr, ".\n" );
+	fprintf(stderr, ".\n");
+	pthread_mutex_unlock(&stderr_lock);
 }
 
-static	char	*
-calc_timestamp(
-	char const *	timestamp,
-	time_t *	t
-)
+static void
+bulk_load(ruleset_t *rs, const char *fn)
 {
-	char *		retval;
-
-	retval = NULL;
-	do	{
-		static struct tm last_tm;
-		timekind_t *	tk = timekinds + date_kind;
-		struct tm	tm;
-
-		memset( &tm, 0, sizeof( tm ) );
-		tm.tm_year = year;
-		retval = strptime( timestamp, tk->in, &tm );
-		if( ! retval )	{
-			error_intro( 0, "unknown date format" );
-			fprintf(
-				stderr,
-				"%s: fmt '%s'\n",
-				me,
-				tk->in
-			);
-			fprintf(
-				stderr,
-				"%s: dat '%*s'\n",
-				me,
-				(int) tk->len,
-				timestamp
-			);
-			memcpy( &tm, &last_tm, sizeof( tm ) );
-			break;
-		}
-		memcpy( &last_tm, &tm, sizeof( tm ) );
-		/* Convert to time_t					 */
-#if	0
-		if( tm.tm_year > 1900 )	{
-			tm.tm_year -= 1900;
-		}
-#endif	/* NOPE */
-		*t = mktime( &tm );
-		/* Tell if we've screwed up the date			 */
-		if( *t == (time_t) -1 )	{
-			retval = NULL;
-		}
-		retval += tk->extra;
-	} while( 0 );
-	return( retval );
-}
-
-static	unsigned
-add_host(
-	char const * const	name
-)
-{
-	unsigned	retval;
-
-	do	{
-		/* See if we know this one already			 */
-		for( retval = 0; retval < hostsPos; ++retval )	{
-			if( !strcmp( name, hosts[retval] ) )	{
-				return( retval );
-			}
-		}
-		/* Add new host to table				 */
-		if( hostsPos >= hosts_qty )	{
-			static	size_t const	incr = 32;
-
-			hosts_qty += incr;
-			hosts = realloc(
-				hosts,
-				sizeof(hosts[0]) * hosts_qty
-			);
-		}
-		retval = hostsPos++;
-		hosts[ retval ] = xstrdup( name );
-		hlen = max(hlen, strlen( name ));
-		xprintf( 2, "added host #%u '%s'", retval, hosts[retval] );
-	} while( 0 );
-	return( retval );
-}
-
-static	void
-add_pattern(
-	pool_t * const		pool,
-	char const * const	rule
-)
-{
-	trigger_t * const	t = pool_alloc( pool );
-
-	trigger_compile( rule, t );
-}
-
-static	void
-bulk_load(
-	pool_t * const		pool,
-	char const * const	fn
-)
-{
-	FILE *		fyle;
-
-	fyle = fopen( fn, "rt" );
-	if( !fyle )	{
-		fprintf(
-			stderr,
-			"%s: cannot read bulk file [%s].\n",
-			me,
-			fn
-		);
+	FILE *fyle = fopen(fn, "r");
+	if (!fyle) {
+		fprintf(stderr, "%s: cannot read bulk file [%s].\n", me, fn);
 		exit(1);
-		/*NOTREACHED*/
 	}
-	for( ; ; )	{
-		char	buffer[ 256 ];
-		char *	bp;
 
-		/* Check for EOF					 */
-		if( !fgets( buffer, sizeof(buffer), fyle ) )	{
+	char *line = NULL;
+	size_t cap = 0;
+	ssize_t n;
+	while ((n = getline(&line, &cap, fyle)) >= 0) {
+		while (n > 0 && isspace((unsigned char)line[n - 1])) {
+			line[--n] = '\0';
+		}
+		char *bp = line;
+		while (*bp && isspace((unsigned char)*bp)) {
+			++bp;
+		}
+		if (*bp) {
+			ruleset_add(rs, bp, 1);
+		}
+	}
+	free(line);
+	fclose(fyle);
+}
+
+static void
+file_result_push(file_result_t *fr, const entry_t *e)
+{
+	if (fr->count >= fr->cap) {
+		size_t new_cap = fr->cap ? fr->cap * 2 : 1024;
+		entry_t *ne = realloc(fr->entries, new_cap * sizeof(entry_t));
+		if (!ne) {
+			perror("out of memory");
+			abort();
+		}
+		fr->entries = ne;
+		fr->cap = new_cap;
+	}
+	fr->entries[fr->count++] = *e;
+}
+
+static void
+process_one_file(file_result_t *fr)
+{
+	arena_init(&fr->arena, 1024u * 1024u);
+	host_table_init(&fr->hosts);
+	if (triggers.count > 0) {
+		fr->trigger_hits = calloc(triggers.count, sizeof(uint64_t));
+		if (!fr->trigger_hits) {
+			perror("out of memory");
+			abort();
+		}
+	}
+
+	const char *fn = fr->filename;
+	xprintf(1, "Processing file '%s'", fn);
+
+	log_reader_t *reader = log_reader_open(fn);
+	if (!reader) {
+		error_msg(fn, 0, errno, "could not open file");
+		fr->failed = 1;
+		return;
+	}
+
+	time_cache_t tc;
+	time_cache_init(&tc);
+
+	char *buf = NULL;
+	size_t cap = 0;
+	ssize_t len;
+	int lineno = 0;
+	uint64_t seq_base = ((uint64_t)fr->file_index) << 40;
+	int have_ignores = (ignores.count > 0);
+	int have_triggers = (triggers.count > 0);
+
+	while ((len = log_reader_getline(reader, &buf, &cap)) >= 0) {
+		++lineno;
+		fr->stats.read += 1;
+
+		if (len == 0) {
+			fr->stats.unvetted += 1;
+			continue;
+		}
+
+		/* Vet leading character appropriately for selected date format */
+		unsigned char first = (unsigned char)buf[0];
+		if (date_kind == TIMEKIND_USA) {
+			if (!isalpha(first)) {
+				fr->stats.unvetted += 1;
+				continue;
+			}
+		} else {
+			if (!isdigit(first)) {
+				fr->stats.unvetted += 1;
+				continue;
+			}
+		}
+
+		time_t when = 0;
+		const char *host = parse_timestamp_fast(
+			&tc, date_kind, full_year, buf, (size_t)len, &when
+		);
+		if (!host) {
+			error_msg(fn, lineno, 0, "unknown date format");
+			fr->stats.poorly_formed += 1;
+			when = (time_t)0;
+			host = ((size_t)len > 16) ? (buf + 16) : (buf + len);
+		}
+
+		if (when > future_cutoff) {
+			continue;
+		}
+
+		if (window && llabs((long long)when - (long long)incident) > (long long)window) {
+			fr->stats.outside_window += 1;
+			continue;
+		}
+
+		/* Split hostname and residual message */
+		const char *end = buf + len;
+		const char *p = host;
+		while (p < end && !isspace((unsigned char)*p)) {
+			++p;
+		}
+		size_t host_len = (size_t)(p - host);
+		const char *resid = p;
+		if (resid < end) {
+			++resid;
+		}
+		size_t resid_len = (size_t)(end - resid);
+
+		/* Ignore check */
+		if (have_ignores && ruleset_match(&ignores, resid, resid_len) != UINT32_MAX) {
+			fr->stats.dropped += 1;
+			continue;
+		}
+
+		/* Trigger check */
+		uint32_t fired_idx = UINT32_MAX;
+		int keep = (int)mark_entries;
+		if (have_triggers) {
+			fired_idx = ruleset_match(&triggers, resid, resid_len);
+			if (fired_idx != UINT32_MAX) {
+				fr->trigger_hits[fired_idx] += 1;
+				keep = 1;
+			}
+		}
+
+		if (keep) {
+			entry_t e;
+			e.trigger_rs = (fired_idx != UINT32_MAX) ? &triggers : NULL;
+			e.trigger_idx = fired_idx;
+			e.host_id = host_table_intern(&fr->hosts, host, host_len);
+			e.host_rank = 0;
+			e.resid_len = (uint32_t)resid_len;
+			e.seq_no = seq_base | (uint64_t)lineno;
+			e.timestamp = when;
+			e.resid = arena_strdup_len(&fr->arena, resid, resid_len);
+			file_result_push(fr, &e);
+		}
+	}
+
+	free(buf);
+	if (log_reader_close(reader) != 0) {
+		error_msg(fn, lineno, errno, "cannot close file");
+		fr->failed = 1;
+	}
+}
+
+static void *
+worker_main(void *arg)
+{
+	worker_ctx_t *ctx = arg;
+	for (;;) {
+		size_t idx = atomic_fetch_add(&ctx->next_idx, 1);
+		if (idx >= ctx->nfiles) {
 			break;
 		}
-		/* Drop line terminator and trailing whitespace		 */
-		for(
-			bp = buffer + strlen(buffer);
-			(bp > buffer) && isspace(bp[-1]);
-			--bp
-		)	{
-			bp[-1] = '\0';
-		}
-		/* Step over leading whitespace				 */
-		for( bp = buffer; *bp && isspace( *bp ); ++bp );
-		/* What's left is a trigger				 */
-		add_pattern( pool, xstrdup( bp ) );
+		process_one_file(&ctx->results[idx]);
 	}
-	fclose( fyle );
+	return NULL;
 }
 
-#if	SHOW_IGNORED
-static	void
-announce_ignored(
-	void
-)
+static inline int
+entry_cmp(const entry_t *a, const entry_t *b)
 {
-	trigger_t *	trigger;
-	pool_iter_t *	iter;
-
-	iter = pool_iter_new( ignores );
-	do	{
-		int		others;
-
-		for(
-			others = 0, trigger = pool_iter_next( iter );
-			trigger;
-			trigger = pool_iter_next( iter )
-		)	{
-			if( !others )	{
-				printf(
-					"# Lines matching these patterns "
-					"have been ignored:\n"
-				);
-				++others;
-			}
-			printf(
-				"#\t%s\n",
-				trigger->s
-			);
-		}
-	} while( 0 );
-	pool_iter_free( &iter );
+	if (a->timestamp != b->timestamp) {
+		return (a->timestamp < b->timestamp) ? -1 : 1;
+	}
+	if (a->host_rank != b->host_rank) {
+		return (a->host_rank < b->host_rank) ? -1 : 1;
+	}
+	if (a->seq_no != b->seq_no) {
+		return (a->seq_no < b->seq_no) ? -1 : 1;
+	}
+	return 0;
 }
-#endif	/* SHOW_IGNORED */
 
-static	void
-process(
-	FILE * const	fyle		/* Syslogd output to scan	 */
-)
+static int
+qsort_entry_cmp(const void *a, const void *b)
 {
-	char		buf[ BUFSIZ ];	/* Incoming line goes here	 */
-	time_t const	future = time( NULL ) + (delta_hours * 60 * 60);
+	return entry_cmp((const entry_t *)a, (const entry_t *)b);
+}
 
-	while( fgets( buf, sizeof(buf), fyle ) )	{
-		int const	l = strlen( buf );
-		char *		bp;
-		char *		host;
-		char *		resid;
-		trigger_t *	fired;
-		int		keep;
-		pool_iter_t *	iter;
-		time_t		when;
+typedef struct heap_node_s {
+	size_t file_idx;
+	size_t pos;
+	entry_t *entry;
+} heap_node_t;
 
-		in_lineno += 1;
-		/* Count this line					 */
-		log_stats.read += 1;
-		/* Vet the line: the first character must be an alpha	 */
-		if( ! isalpha( buf[ 0 ] ) )	{
-			log_stats.unvetted += 1;
-			continue;
+static void
+heap_sift_down(heap_node_t *h, size_t n, size_t i)
+{
+	for (;;) {
+		size_t l = 2 * i + 1;
+		size_t r = l + 1;
+		size_t smallest = i;
+		if (l < n && entry_cmp(h[l].entry, h[smallest].entry) < 0) {
+			smallest = l;
 		}
-		/* Drop trailing whitespace				 */
-		for( bp = buf + l; (bp > buf) && isspace(bp[-1]); --bp ) {
-			bp[-1] = '\0';
+		if (r < n && entry_cmp(h[r].entry, h[smallest].entry) < 0) {
+			smallest = r;
 		}
-		/* Convert info to timestamp				 */
-		host = calc_timestamp( buf, &when );
-		/* Bad date, show it first in list			 */
-		if( !host )	{
-			log_stats.poorly_formed += 1;
-			when = (time_t) 0;
-			host = buf + 16;
+		if (smallest == i) {
+			break;
 		}
-		xprintf(
-			3,
-			"when=%lu, future=%lu, incident=%lu, window=%lu",
-			when,
-			future,
-			incident,
-			window
-		);
-		if( when > future )	{
-			/*
-			 * Looks as if /var/log/messages has wrapped and
-			 * what we think is a current line is actually
-			 * from a year ago.  Message entries do not include
-			 * the year, so this entry is from another year.
-			 */
-			xprintf(
-				3,
-				"when=%lu, future=%lu",
-				when,
-				future
-			);
-			continue;
-		}
-		if( window && (abs(when - incident) > window) )	{
-			log_stats.outside_window += 1;
-			continue;
-		}
-		for( resid = host; *resid && !isspace( *resid ); ++resid );
-		if( *resid )	{
-			(*resid++) = '\0';
-		}
-		/* Qualify the line					 */
-		iter = pool_iter_new( ignores );
-		fired = NULL;
-		do	{
-			for(
-				fired = pool_iter_next( iter );
-				fired;
-				fired = pool_iter_next( iter )
-			)	{
-				if( trigger_match( resid, fired, NULL ) ) {
-					/* Leave loop early		 */
-					break;
-				}
-			}
-		} while( 0 );
-		pool_iter_free( &iter );
-		if( fired )	{
-			/* Do not want this line at all			 */
-			log_stats.dropped += 1;
-			continue;
-		}
-		/* Pick a matching trigger				 */
-		keep = mark_entries;
-		iter = pool_iter_new( triggers );
-		do	{
-			/* Find a trigger that fits			 */
-			for(
-				fired = pool_iter_next( iter );
-				fired;
-				fired = pool_iter_next( iter )
-			)	{
-				if( trigger_match( resid, fired, NULL ) ) {
-					fired->hits += 1;
-					keep  = 1;
-					break;
-				}
-			}
-		} while( 0 );
-		pool_iter_free( &iter );
-		/* Remember this entry if we're keeping them		 */
-		if( keep )	{
-			entry_t * const	e = pool_alloc( entries );
-
-			e->host_id    = add_host( host );
-			e->timestamp  = when;
-			e->trigger    = fired;
-			e->resid      = xstrdup( resid );
-			entries_qty  += 1;
-		}
+		heap_node_t tmp = h[i];
+		h[i] = h[smallest];
+		h[smallest] = tmp;
+		i = smallest;
 	}
 }
 
-static	int
-compar(
-	const void *	l,
-	const void *	r
+static entry_t **
+merge_results(
+	file_result_t *results,
+	size_t nfiles,
+	host_table_t *global_hosts,
+	size_t *out_total
 )
 {
-	entry_t * const *	le = l;
-	entry_t * const *	re = r;
-	int		retval;
-
-	/* Order by time then by host					 */
-	if( le[0]->timestamp < re[0]->timestamp )	{
-		retval = -1;
-	} else if( le[0]->timestamp == re[0]->timestamp )	{
-		retval = strcmp( hosts[le[0]->host_id], hosts[re[0]->host_id] );
-	} else	{
-		retval = 1;
+	/* Step 1: Aggregate stats, hits, and merge host tables */
+	size_t total = 0;
+	uint32_t **remaps = calloc(nfiles, sizeof(uint32_t *));
+	if (!remaps) {
+		perror("out of memory");
+		abort();
 	}
-	return( retval );
-}
 
-static	void
-flatten_and_sort_entries(
-	void
-)
-{
-	pool_iter_t *	iter;
-
-	flat_entries = xmalloc( entries_qty * sizeof( flat_entries[0] ) );
-	iter	     = pool_iter_new( entries );
-	do	{
-		entry_t * *	etp;
-		entry_t *	e;
-
-		/* Build index of entry addresses			 */
-		for(
-			etp = flat_entries,
-			e = pool_iter_next( iter );
-			e;
-			e = pool_iter_next( iter ),
-			++etp
-		)	{
-			*etp = e;
-		}
-		/* Order table of entry addresses			 */
-		xprintf( 1, "Sorting %u entries", (unsigned) entries_qty );
-		qsort(
-			flat_entries,
-			entries_qty,
-			sizeof(flat_entries[0]),
-			compar
-		);
-		log_stats.flattened = entries_qty;
-	} while( 0 );
-	pool_iter_free( &iter );
-}
-
-static	void
-sgr_host(
-	unsigned	host_id
-)
-{
-	/* Color 30 is black, up to color 37 which is white		 */
-	printf( "\033[1;%dm", (31 + ((host_id+1) % 6)) );
-}
-
-static	void
-print_one_entry(
-	entry_t * const		e
-)
-{
-	static const char	fmt[] = "%-*s ";
-	timekind_t const * const tk = timekinds + date_kind;
-	struct tm *		tm;
-	size_t			indent;
-	char			when[ 80 ];
-
-	indent = 0;
-	/* Count it							 */
-	log_stats.output += 1;
-	/* Mind the gap							 */
-	if( do_gap )	{
-		static	time_t	last;
-
-		if( last )	{
-			time_t		delta;
-
-			delta = e->timestamp - last;
-			if( delta >= gap_threshold )	{
-				char	buffer[ BUFSIZ + 1 ];
-				char *	bp;
-				time_t	days;
-				time_t	hours;
-				time_t	minutes;
-				time_t	seconds;
-
-				seconds = delta;
-				days = seconds / SEC_PER_DAY;
-				seconds -= (days * SEC_PER_DAY);
-				hours = seconds / SEC_PER_HOUR;
-				seconds -= (hours * SEC_PER_HOUR);
-				minutes = seconds / SEC_PER_MINUTE;
-				seconds -= (minutes * SEC_PER_MINUTE);
-				bp = buffer;
-				if( days )	{
-					bp += sprintf( bp, " %lu-day", (unsigned long) days );
-				}
-				if( hours )	{
-					bp += sprintf( bp, " %lu-hour", (unsigned long) hours );
-				}
-				if( minutes )	{
-					bp += sprintf( bp, " %lu-minute", (unsigned long) minutes );
-				}
-				if( seconds )	{
-					bp += sprintf( bp, " %lu-second", (unsigned long) seconds );
-				}
-				if( bp == buffer )	{
-					bp += sprintf( bp, " %lu-second", (unsigned long) delta );
-				}
-				printf( "\n%s***%s gap detected. ***\n\n",
-					no_thumb,
-					buffer
-				);
-			}
-		}
-		last = e->timestamp;
-	}
-	/* First, the thumb (if marked)					 */
-	if( mark_entries )	{
-		printf(
-			"%s",
-			e->trigger == NULL ? no_thumb : thumb
-		);
-		indent += strlen( thumb );
-	}
-	/* Output a line number if we were asked nicely			 */
-	if( want_lineno )	{
-		static	unsigned long	lineno;
-		static	unsigned int	width;
-
-		if( !width )	{
-			width = (unsigned int) log10( entries_qty );
-		}
-		printf( "%*lu ", width, ++lineno );
-		indent += width;
-	}
-	/* Special case: show rule if asked				 */
-	if( show_rules )	{
-		printf(
-			"%-15.15s ",
-			e->trigger ? e->trigger->s : ""
-		);
-		indent += 16;
-	}
-	/* Second, the date						 */
-	tm = localtime( &e->timestamp );
-	strftime(
-		when,
-		sizeof( when ) - 1,
-		(char *) tk->out ? tk->out : tk->in,
-		tm
-	);
-	printf(
-		"%s ",
-		when
-	);
-	indent += strlen( when ) + 1;
-	/* Third, the host name					 */
-	if( colorize )	{
-		sgr_host( e->host_id );
-		printf( fmt, (int) hlen, hosts[e->host_id] );
-		printf( "%s", sgr_reset );
-	} else	{
-		printf( fmt, (int) hlen, hosts[e->host_id] );
-	}
-	indent += hlen;
-	/* Now, the remainder of the text			 */
-	if( colorize && (e->trigger != NULL) )	{
-		regmatch_t		matches[10];
-
-		if( !regexec(
-			&e->trigger->re,
-			e->resid,
-			DIM(matches),
-			matches,
-			0
-		) )	{
-			regmatch_t * const	rm = matches+0;
-			char * const		resid = e->resid;
-
-			if( asprintf(
-				&e->resid,
-				"%.*s" "%s%.*s%s" "%s",
-				rm->rm_so,
-				resid,
-				sgr_red,
-				rm->rm_eo - rm->rm_so,
-				resid + rm->rm_so,
-				sgr_reset,
-				resid + rm->rm_eo
-			) != -1 )	{
-				free( resid );
-			} else	{
-				e->resid = resid;
-			}
-		}
-	}
-	{
-		char *	bp;
-		size_t	do_indent;
-
-		do_indent = 0;
-		for( bp = e->resid; bp && *bp; do_indent = indent )	{
-			char const	needle[] = "\\n";
-			size_t const	len_needle = sizeof( needle ) - 1;
-			char *		eos;
-			int		stride;
-
-			eos = strstr( bp, needle );
-			if( ! eos )	{
-				/* Did not find another line separator; point to end */
-				eos = bp + strlen( bp );
-			}
-			stride = ( eos - bp );
-			if( do_indent )	{
-				printf( "%*.*s ", (int) indent, (int) indent, "" );
-			}
-			printf( "%.*s\n", stride, bp );
-			if( *eos )	{
-				eos += len_needle;
-			}
-			bp = eos;
-		}
-	}
-}
-
-static	void
-print_entries(
-	void
-)
-{
-	size_t			i;
-
-	/* Calculate a blank thumb for un-marked entries		 */
-	no_thumb = xstrdup( thumb );
-	memset( no_thumb, ' ', strlen(no_thumb) );
-	/* Iterate over the kept entries, printing all of them		 */
-	xprintf( 1, "Listing %u entries", (unsigned) entries_qty );
-	for( i = 0; i < entries_qty; ++i )	{
-		entry_t * const		e = flat_entries[i];
-
-		print_one_entry( e );
-	}
-}
-
-static	int
-has_ext(
-	char const * const	fn,
-	char const * const	ext
-)
-{
-	int			retval;
-
-	retval = 0;
-	do	{
-		char const *	bn;
-		char const *	ep;
-
-		bn = strrchr( fn, '/' );
-		if( bn )	{
-			++bn;
-		} else	{
-			bn = fn;
-		}
-		ep = strrchr( bn, '.' );
-		if( ep && !strcmp( ep, ext ) )	{
-			retval = 1;
-		}
-	} while( 0 );
-	return( retval );
-}
-
-static	void
-do_file(
-	char const * const	fn
-)
-{
-	FILE *		fyle;
-	int		(*closer)( FILE * );
-
-	xprintf( 1, "Processing file '%s'", fn );
-	if( has_ext( fn, ".gz" ) )	{
-		char	cmd[ BUFSIZ ];
-		int	n;
-
-		n = snprintf( cmd, sizeof(cmd), "/bin/zcat -- %s", fn );
-		if( n > sizeof(cmd) )	{
-			perror( fn );
-			exit( 1 );
-		}
-		fyle = popen( cmd, "r" );
-		closer = pclose;
-	} else if( has_ext( fn, ".bz2" ) )	{
-		char	cmd[ BUFSIZ ];
-		int	n;
-
-		n = snprintf( cmd, sizeof(cmd), "/bin/bzcat -- %s", fn );
-		if( n > sizeof(cmd) )	{
-			perror( fn );
-			exit( 1 );
-		}
-		fyle = popen( cmd, "r" );
-		closer = pclose;
-	} else if( has_ext( fn, ".xz" ) )	{
-		char	cmd[ BUFSIZ ];
-		int	n;
-
-		n = snprintf( cmd, sizeof(cmd), "/bin/xzcat -- %s", fn );
-		if( n > sizeof(cmd) )	{
-			perror( fn );
-			exit( 1 );
-		}
-		fyle = popen( cmd, "r" );
-		closer = pclose;
-	} else if( has_ext( fn, ".Z" ) )	{
-		char	cmd[ BUFSIZ ];
-		int	n;
-
-		n = snprintf( cmd, sizeof(cmd), "/bin/zcat %s", fn );
-		if( n > sizeof(cmd) )	{
-			perror( fn );
-			exit( 1 );
-		}
-		fyle = popen( cmd, "r" );
-		closer = pclose;
-	} else	{
-		fyle = fopen( fn, "rt" );
-		closer = fclose;
-	}
-	in_filename = fn;
-	in_lineno   = 0;
-	if( !fyle )	{
-		error_intro(
-			errno,
-			"could not open file"
-		);
-		++nonfatal;
-	} else	{
-		struct stat	st;
-
-		if( fstat( fileno( fyle ), &st ) )	{
-			error_intro(
-				errno,
-				"cannot determine if pipe or not"
-			);
-			st.st_mode = S_IFREG;
-		}
-		/* If this doesn't work, nobody cares			 */
-		(void) posix_fadvise(
-			fileno(fyle),
-			(off_t) 0,
-			(off_t) 0,
-			(POSIX_FADV_SEQUENTIAL)
-		);
-		/* Buffer in 1-page chunks				 */
-		if( setvbuf( fyle, NULL, _IOFBF, getpagesize() * 16 ) )	{
-			error_intro(
-				errno,
-				"failed to set buffer size"
-			);
-		}
-		process( fyle );
-		if( (*closer)( fyle ) )	{
-			error_intro(
-				errno,
-				"cannot close file"
-			);
+	for (size_t fi = 0; fi < nfiles; ++fi) {
+		file_result_t *fr = &results[fi];
+		if (fr->failed) {
 			++nonfatal;
 		}
-		in_filename = NULL;
-		in_lineno   = -1;
+		log_stats.read += fr->stats.read;
+		log_stats.poorly_formed += fr->stats.poorly_formed;
+		log_stats.unvetted += fr->stats.unvetted;
+		log_stats.outside_window += fr->stats.outside_window;
+		log_stats.dropped += fr->stats.dropped;
+		total += fr->count;
+
+		if (fr->trigger_hits) {
+			for (uint32_t t = 0; t < triggers.count; ++t) {
+				triggers.rules[t].hits += fr->trigger_hits[t];
+			}
+			free(fr->trigger_hits);
+			fr->trigger_hits = NULL;
+		}
+
+		if (fr->hosts.count > 0) {
+			remaps[fi] = xmalloc(fr->hosts.count * sizeof(uint32_t));
+			for (uint32_t h = 0; h < fr->hosts.count; ++h) {
+				remaps[fi][h] = host_table_intern(
+					global_hosts, fr->hosts.names[h], fr->hosts.lens[h]
+				);
+			}
+		}
+		host_table_destroy(&fr->hosts);
+	}
+
+	host_table_compute_ranks(global_hosts);
+
+	/* Step 2: Remap host IDs/ranks and verify per-file sortedness */
+	size_t active_files = 0;
+	size_t single_idx = 0;
+	for (size_t fi = 0; fi < nfiles; ++fi) {
+		file_result_t *fr = &results[fi];
+		if (fr->count == 0) {
+			free(remaps[fi]);
+			continue;
+		}
+		++active_files;
+		single_idx = fi;
+
+		uint32_t *rmap = remaps[fi];
+		int sorted = 1;
+		for (size_t i = 0; i < fr->count; ++i) {
+			entry_t *e = &fr->entries[i];
+			uint32_t gid = rmap[e->host_id];
+			e->host_id = gid;
+			e->host_rank = global_hosts->ranks[gid];
+			if (sorted && i > 0 && entry_cmp(&fr->entries[i - 1], e) > 0) {
+				sorted = 0;
+			}
+		}
+		free(remaps[fi]);
+
+		if (!sorted) {
+			xprintf(1, "Sorting out-of-order file %zu (%zu entries)", fi, fr->count);
+			qsort(fr->entries, fr->count, sizeof(entry_t), qsort_entry_cmp);
+		}
+	}
+	free(remaps);
+
+	*out_total = total;
+	log_stats.flattened = total;
+	if (total == 0) {
+		return NULL;
+	}
+
+	entry_t **flat = xmalloc(total * sizeof(entry_t *));
+
+	/* Step 3: Fast path for 1 active file (O(N), no heap) */
+	if (active_files == 1) {
+		file_result_t *fr = &results[single_idx];
+		for (size_t i = 0; i < fr->count; ++i) {
+			flat[i] = &fr->entries[i];
+		}
+		return flat;
+	}
+
+	/* Step 4: K-way min-heap merge (O(N log K)) */
+	xprintf(1, "K-way merging %zu entries from %zu files", total, active_files);
+	heap_node_t *heap = xmalloc(active_files * sizeof(heap_node_t));
+	size_t hsize = 0;
+	for (size_t fi = 0; fi < nfiles; ++fi) {
+		if (results[fi].count > 0) {
+			heap[hsize].file_idx = fi;
+			heap[hsize].pos = 0;
+			heap[hsize].entry = &results[fi].entries[0];
+			++hsize;
+		}
+	}
+	for (size_t i = hsize / 2; i > 0; --i) {
+		heap_sift_down(heap, hsize, i - 1);
+	}
+
+	size_t out_i = 0;
+	while (hsize > 0) {
+		flat[out_i++] = heap[0].entry;
+		size_t fi = heap[0].file_idx;
+		size_t next_pos = heap[0].pos + 1;
+		if (next_pos < results[fi].count) {
+			heap[0].pos = next_pos;
+			heap[0].entry = &results[fi].entries[next_pos];
+			heap_sift_down(heap, hsize, 0);
+		} else {
+			heap[0] = heap[--hsize];
+			if (hsize > 0) {
+				heap_sift_down(heap, hsize, 0);
+			}
+		}
+	}
+
+	free(heap);
+	return flat;
+}
+
+static inline void
+write_spaces(size_t count)
+{
+	static const char spaces[65] =
+		"                                                                ";
+	while (count > 0) {
+		size_t chunk = count < 64 ? count : 64;
+		fwrite(spaces, 1, chunk, stdout);
+		count -= chunk;
 	}
 }
 
-static	void
-dump_rules(
-	void
-)
+static void
+print_gap_banner(time_t delta)
 {
-	pool_iter_t *		iter;
+	char buffer[256];
+	char *bp = buffer;
+	time_t seconds = delta;
+	time_t days = seconds / SEC_PER_DAY;
+	seconds -= days * SEC_PER_DAY;
+	time_t hours = seconds / SEC_PER_HOUR;
+	seconds -= hours * SEC_PER_HOUR;
+	time_t minutes = seconds / SEC_PER_MINUTE;
+	seconds -= minutes * SEC_PER_MINUTE;
 
-	iter = pool_iter_new( triggers );
-	do	{
-		char const	hdr_fmt[] = "%40s  %s\n";
-		char const	cnt_fmt[] = "%40s  %u\n";
-		trigger_t *	t;
-
-		printf( "\n" );
-		printf( hdr_fmt, "R U L E", "Hits" );
-		printf( hdr_fmt, "------------------", "-----" );
-		for(
-			t = pool_iter_next( iter );
-			t;
-			t = pool_iter_next( iter )
-		)	{
-			if( t->hits )	{
-				printf( cnt_fmt, t->s, t->hits );
-			}
-		}
-	} while( 0 );
-	pool_iter_free( &iter );
+	if (days) {
+		bp += sprintf(bp, " %lu-day", (unsigned long)days);
+	}
+	if (hours) {
+		bp += sprintf(bp, " %lu-hour", (unsigned long)hours);
+	}
+	if (minutes) {
+		bp += sprintf(bp, " %lu-minute", (unsigned long)minutes);
+	}
+	if (seconds || bp == buffer) {
+		bp += sprintf(bp, " %lu-second", (unsigned long)(seconds ? seconds : delta));
+	}
+	printf("\n%s***%s gap detected. ***\n\n", no_thumb, buffer);
 }
 
-static	int
-only_messages(
-	const struct dirent *	de
-)
+static void
+emit_resid_lines(const char *s, size_t len, size_t indent)
 {
-	int			retval;
+	const char *p = s;
+	const char *end = s + len;
+	int do_indent = 0;
 
-	retval = 0;
-	do	{
-		retval = !strncmp( de->d_name, "messages", 8 );
-	} while( 0 );
-	return( retval );
-}
+	if (len == 0) {
+		fputc('\n', stdout);
+		return;
+	}
 
-static	int
-needs_quoting(
-	char const *	s
-)
-{
-	int		retval;
-
-	retval = 0;
-	do	{
-		static char const	shell_only[] = "\n\t $`{}()[]*#\"";
-		int			c;
-
-		while( (c = *s++ & 0xFF) )	{
-			if( strchr( shell_only, c ) )	{
-				retval = 1;
+	while (p < end) {
+		const char *bs = memchr(p, '\\', (size_t)(end - p));
+		const char *eos = end;
+		while (bs && (bs + 1) < end) {
+			if (bs[1] == 'n') {
+				eos = bs;
 				break;
 			}
+			bs = memchr(bs + 1, '\\', (size_t)(end - (bs + 1)));
 		}
-	} while( 0 );
-	return( retval );
+		if (do_indent) {
+			write_spaces(indent);
+			fputc(' ', stdout);
+		}
+		fwrite(p, 1, (size_t)(eos - p), stdout);
+		fputc('\n', stdout);
+		if (eos < end) {
+			p = eos + 2;
+		} else {
+			p = end;
+		}
+		do_indent = 1;
+	}
 }
 
-static	void
-introspect(
-	int		argc,
-	char * *	argv
-)
+static void
+print_entries(entry_t **flat_entries, size_t nentries, const host_table_t *global_hosts)
 {
-	char * *	thumb;
-	char *		sep;
-	char *		token;
+	/* Large stdout buffer for fast bulk emission */
+	(void)setvbuf(stdout, NULL, _IOFBF, 262144);
 
-	if( getuid() == 0 )	{
-		sep = "# ";
-	} else	{
-		sep = "$ ";
+	thumb_len = strlen(thumb);
+	no_thumb = xmalloc(thumb_len + 1);
+	memset(no_thumb, ' ', thumb_len);
+	no_thumb[thumb_len] = '\0';
+
+	unsigned lineno_width = 1;
+	if (want_lineno) {
+		for (size_t n = nentries; n >= 10; n /= 10) {
+			++lineno_width;
+		}
 	}
-	for( thumb = argv; (token = *thumb); ++thumb )	{
-		char *	fmt;
 
-		if( needs_quoting( token ) )	{
-			if( strchr( token, '\'' ) == NULL )	{
-				fmt = "%s'%s'";
-			} else	{
-				fmt = "%s\"%s\"";
+	size_t hlen = global_hosts->max_len;
+	time_cache_t tc;
+	time_cache_init(&tc);
+
+	char *color_scratch = NULL;
+	size_t color_cap = 0;
+
+	time_t last_ts = 0;
+	int have_last_ts = 0;
+
+	xprintf(1, "Listing %zu entries", nentries);
+
+	for (size_t i = 0; i < nentries; ++i) {
+		const entry_t *e = flat_entries[i];
+		size_t indent = 0;
+
+		log_stats.output += 1;
+
+		if (do_gap) {
+			if (have_last_ts) {
+				time_t delta = e->timestamp - last_ts;
+				if (delta >= gap_threshold) {
+					print_gap_banner(delta);
+				}
 			}
-		} else	{
+			last_ts = e->timestamp;
+			have_last_ts = 1;
+		}
+
+		if (mark_entries) {
+			fwrite(e->trigger_rs == NULL ? no_thumb : thumb, 1, thumb_len, stdout);
+			indent += thumb_len;
+		}
+
+		if (want_lineno) {
+			printf("%*lu ", (int)lineno_width, (unsigned long)(i + 1));
+			indent += lineno_width;
+		}
+
+		if (show_rules) {
+			const char *rname = (e->trigger_rs && e->trigger_idx != UINT32_MAX)
+				? e->trigger_rs->rules[e->trigger_idx].pattern
+				: "";
+			printf("%-15.15s ", rname);
+			indent += 16;
+		}
+
+		size_t when_len = 0;
+		const char *when = format_timestamp_fast(&tc, date_kind, e->timestamp, &when_len);
+		fwrite(when, 1, when_len, stdout);
+		fputc(' ', stdout);
+		indent += when_len + 1;
+
+		const char *hname = global_hosts->names[e->host_id];
+		size_t hnamelen = global_hosts->lens[e->host_id];
+		if (colorize) {
+			static const char *const host_colors[6] = {
+				"\033[1;31m", "\033[1;32m", "\033[1;33m",
+				"\033[1;34m", "\033[1;35m", "\033[1;36m"
+			};
+			const char *hc = host_colors[(e->host_id + 1) % 6];
+			fwrite(hc, 1, 7, stdout);
+			fwrite(hname, 1, hnamelen, stdout);
+			if (hlen > hnamelen) {
+				write_spaces(hlen - hnamelen);
+			}
+			fputc(' ', stdout);
+			fwrite(sgr_reset, 1, sizeof(sgr_reset) - 1, stdout);
+		} else {
+			fwrite(hname, 1, hnamelen, stdout);
+			if (hlen > hnamelen) {
+				write_spaces(hlen - hnamelen);
+			}
+			fputc(' ', stdout);
+		}
+		indent += hlen;
+
+		/* Residual text (optionally colorizing match span without per-line alloc) */
+		if (colorize && e->trigger_rs != NULL && e->trigger_idx != UINT32_MAX) {
+			size_t so = 0, eo = 0;
+			if (ruleset_find_span(e->trigger_rs, e->trigger_idx, e->resid, e->resid_len, &so, &eo)) {
+				/* Check if line contains literal "\\n" */
+				int has_esc_nl = 0;
+				const char *bs = memchr(e->resid, '\\', e->resid_len);
+				while (bs && (size_t)(bs - e->resid) + 1 < e->resid_len) {
+					if (bs[1] == 'n') {
+						has_esc_nl = 1;
+						break;
+					}
+					bs = memchr(bs + 1, '\\', e->resid_len - (size_t)(bs + 1 - e->resid));
+				}
+
+				if (!has_esc_nl) {
+					fwrite(e->resid, 1, so, stdout);
+					fwrite(sgr_red, 1, sizeof(sgr_red) - 1, stdout);
+					fwrite(e->resid + so, 1, eo - so, stdout);
+					fwrite(sgr_reset, 1, sizeof(sgr_reset) - 1, stdout);
+					fwrite(e->resid + eo, 1, e->resid_len - eo, stdout);
+					fputc('\n', stdout);
+					continue;
+				}
+
+				size_t need = e->resid_len + sizeof(sgr_red) + sizeof(sgr_reset);
+				if (need > color_cap) {
+					color_cap = need * 2;
+					color_scratch = realloc(color_scratch, color_cap);
+					if (!color_scratch) {
+						perror("out of memory");
+						abort();
+					}
+				}
+				char *dst = color_scratch;
+				memcpy(dst, e->resid, so);
+				dst += so;
+				memcpy(dst, sgr_red, sizeof(sgr_red) - 1);
+				dst += sizeof(sgr_red) - 1;
+				memcpy(dst, e->resid + so, eo - so);
+				dst += eo - so;
+				memcpy(dst, sgr_reset, sizeof(sgr_reset) - 1);
+				dst += sizeof(sgr_reset) - 1;
+				memcpy(dst, e->resid + eo, e->resid_len - eo);
+				dst += e->resid_len - eo;
+				emit_resid_lines(color_scratch, (size_t)(dst - color_scratch), indent);
+				continue;
+			}
+		}
+
+		emit_resid_lines(e->resid, e->resid_len, indent);
+	}
+
+	free(color_scratch);
+	free(no_thumb);
+	no_thumb = NULL;
+}
+
+static void
+dump_rules(void)
+{
+	static const char hdr_fmt[] = "%40s  %s\n";
+	static const char cnt_fmt[] = "%40s  %lu\n";
+
+	printf("\n");
+	printf(hdr_fmt, "R U L E", "Hits");
+	printf(hdr_fmt, "------------------", "-----");
+	for (uint32_t i = 0; i < triggers.count; ++i) {
+		if (triggers.rules[i].hits) {
+			printf(cnt_fmt, triggers.rules[i].pattern, (unsigned long)triggers.rules[i].hits);
+		}
+	}
+}
+
+static int
+only_messages(const struct dirent *de)
+{
+	return strncmp(de->d_name, "messages", 8) == 0;
+}
+
+static int
+needs_quoting(const char *s)
+{
+	static const char shell_only[] = "\n\t $`{}()[]*#\"";
+	unsigned char c;
+	while ((c = (unsigned char)*s++) != 0) {
+		if (strchr(shell_only, c)) {
+			return 1;
+		}
+	}
+	return 0;
+}
+
+static void
+introspect(int argc, char **argv)
+{
+	(void)argc;
+	const char *sep = (getuid() == 0) ? "# " : "$ ";
+	for (char **p = argv; *p; ++p) {
+		const char *token = *p;
+		const char *fmt;
+		if (needs_quoting(token)) {
+			fmt = (strchr(token, '\'') == NULL) ? "%s'%s'" : "%s\"%s\"";
+		} else {
 			fmt = "%s%s";
 		}
-		printf( fmt, sep, token );
+		printf(fmt, sep, token);
 		sep = " ";
 	}
-	printf( ";\n" );
+	printf(";\n");
 }
 
 int
-main(
-	int		argc,
-	char *		argv[]
-)
+main(int argc, char *argv[])
 {
-	int		c;
+	const char *slash = strrchr(argv[0], '/');
+	me = slash ? (slash + 1) : argv[0];
 
-	/* Compute our process name					 */
-	me = strrchr( argv[0], '/' ) + 1;
-	if( me == (char *) 1 )	{
-		me = argv[0];
-	}
-	/* Setup the pools we'll be using				 */
-	triggers = pool_new( sizeof(trigger_t), NULL, NULL );
-	entries  = pool_new( sizeof(entry_t), NULL, NULL );
-	ignores  = pool_new( sizeof(trigger_t), NULL, NULL );
-	/* Process command line						 */
-	while( (c = getopt( argc, argv, "Xa:A:cd:DG:gi:I:lmnNO:o:rst:w:W:vy:" )) != EOF ) {
-		switch( c )	{
+	ruleset_init(&triggers, 0);
+	ruleset_init(&ignores, 0);
+
+	int c;
+	while ((c = getopt(argc, argv, "Xa:A:cd:DG:gi:I:lmnNO:o:rst:w:W:vy:")) != EOF) {
+		switch (c) {
 		default:
-			fprintf(
-				stderr,
-				"%s: not implemented yet [-%c]\n",
-				me,
-				c
-			);
+			fprintf(stderr, "%s: not implemented yet [-%c]\n", me, c);
 			++nonfatal;
 			break;
 		case '?':
-			fprintf(
-				stderr,
-				"%s: unknown switch [-%c]\n",
-				me,
-				c
-			);
+			fprintf(stderr, "%s: unknown switch [-%c]\n", me, optopt ? optopt : c);
 			++nonfatal;
 			break;
 		case 'D':
@@ -971,40 +802,26 @@ main(
 			break;
 		case 'X':
 			++debug;
-			xprintf_set_debug( debug );
+			xprintf_set_debug(debug);
 			break;
 		case 'a':
-			add_pattern( triggers, optarg );
+			ruleset_add(&triggers, optarg, 0);
 			break;
 		case 'A':
-			bulk_load( triggers, optarg );
+			bulk_load(&triggers, optarg);
 			break;
 		case 'c':
 			colorize = 1;
 			mark_entries = 1;
 			break;
 		case 'd':
-			{
-				for(
-					date_kind = 0;
-					date_kind < Ntimekinds;
-					++date_kind
-				)	{
-					if( !strcasecmp(
-						optarg,
-						timekinds[date_kind].name
-					) )	{
-						break;
-					}
-				}
-				if( date_kind >= Ntimekinds )	{
-					fprintf(
-						stderr,
-					"Date type not recognized: %s\n",
-						optarg
-					);
-					exit( 1 );
-				}
+			if (strcasecmp(optarg, "USA") == 0) {
+				date_kind = TIMEKIND_USA;
+			} else if (strcasecmp(optarg, "ISO") == 0) {
+				date_kind = TIMEKIND_ISO;
+			} else {
+				fprintf(stderr, "Date type not recognized: %s\n", optarg);
+				exit(1);
 			}
 			break;
 		case 'g':
@@ -1012,13 +829,13 @@ main(
 			mark_entries = 1;
 			break;
 		case 'G':
-			gap_threshold = strtoul( optarg, NULL, 10 );
+			gap_threshold = (time_t)strtoul(optarg, NULL, 10);
 			break;
 		case 'i':
-			add_pattern( ignores, optarg );
+			ruleset_add(&ignores, optarg, 0);
 			break;
 		case 'I':
-			bulk_load( ignores, optarg );
+			bulk_load(&ignores, optarg);
 			break;
 		case 'l':
 			list_triggers = 1;
@@ -1036,7 +853,7 @@ main(
 			ofile = optarg;
 			break;
 		case 'O':
-			delta_hours = strtol( optarg, NULL, 0 );
+			delta_hours = (time_t)strtol(optarg, NULL, 0);
 			break;
 		case 'r':
 			show_rules = 1;
@@ -1049,194 +866,221 @@ main(
 			thumb = optarg;
 			break;
 		case 'v':
-			printf(
-				"%s %s\n",
-				me,
-				VERSION
-#if	HAVE_LIBPCRE
-				" with PCRE"
-#endif	/* HAVE_LIBPCRE */
-			);
+			printf("%s %s (AC+pthreads"
+#ifdef HAVE_ZLIB
+			       "+zlib"
+#endif
+			       ")\n", me, VERSION);
 			exit(0);
-			/*NOTREACHED*/
 		case 'w':
 			about = optarg;
 			break;
-		case 'W':
-			{
-				char *	eos;
-				window = (time_t) strtoul(
-					optarg,
-					&eos,
-					10
-				);
-				switch( tolower( *eos & 0xFF ) )	{
-				default:
-					fprintf(
-						stderr,
-						"%s: bad scaler '%s'.\n",
-						me,
-						eos
-					);
-					exit(1);
-					/*NOTREACHED			 */
-				case 'w':
-					window *= 7;
-				case 'h':
-					window *= 60;
-				case 'm':
-					window *= 60;
-				case 's':
-				case '\0':
-					break;
-				}
+		case 'W': {
+			char *eos = NULL;
+			unsigned long val = strtoul(optarg, &eos, 10);
+			switch (tolower((unsigned char)*eos)) {
+			case 'w':
+				val *= 7UL * 24UL * 3600UL;
+				break;
+			case 'd':
+				val *= 24UL * 3600UL;
+				break;
+			case 'h':
+				val *= 3600UL;
+				break;
+			case 'm':
+				val *= 60UL;
+				break;
+			case 's':
+			case '\0':
+				break;
+			default:
+				fprintf(stderr, "%s: bad scaler '%s'.\n", me, eos);
+				exit(1);
 			}
+			window = (time_t)val;
 			break;
+		}
 		case 'y':
-			year = strtol( optarg, NULL, 10 ) - 1900;
+			full_year = (int)strtol(optarg, NULL, 10);
 			break;
 		}
 	}
-	/* Choose current year unless we've be told otherwise		 */
-	if( year <= 0 )	{
-		time_t const	now = time( NULL );
-		struct tm const *	tm = localtime(&now);
-		year = tm->tm_year;
+
+	if (full_year <= 0) {
+		time_t now = time(NULL);
+		struct tm tm;
+		localtime_r(&now, &tm);
+		full_year = tm.tm_year + 1900;
 	}
-	/* Figure out about when the incident was supposed to happen	 */
-	if( about )	{
-		if( ! calc_timestamp( about, &incident ) )	{
-			fprintf(
-				stderr,
-				"%s: illegal incident time '%s'.\n",
-				me,
-				optarg
-			);
+
+	future_cutoff = time(NULL) + (delta_hours * 3600);
+
+	if (about) {
+		time_cache_t tc;
+		time_cache_init(&tc);
+		if (!parse_timestamp_fast(&tc, date_kind, full_year, about, strlen(about), &incident)) {
+			fprintf(stderr, "%s: illegal incident time '%s'.\n", me, about);
 			exit(1);
 		}
-		if( !window )	{
-			/* Default window is one day		 */
-			window = (time_t) (24*60*60);
+		if (!window) {
+			window = (time_t)(24 * 60 * 60);
 		}
 	}
-	/* Compile internal triggers unless we are forbidden		 */
-	if( load_builtin_rules )	{
-		char const * const *	builtin;
 
-		for( builtin = builtin_triggers; *builtin; ++builtin )	{
-			/* Skip deleted builtin rules			 */
-			if( *builtin != (char *) -1 )	{
-				add_pattern( triggers, *builtin );
+	if (load_builtin_rules) {
+		for (const char *const *bp = builtin_triggers; *bp; ++bp) {
+			if (*bp != (const char *)-1) {
+				ruleset_add(&triggers, *bp, 0);
 			}
 		}
 	}
-	/* List known triggers if asked					 */
-	if( list_triggers )	{
-		pool_iter_t *	iter;
-		trigger_t *	t;
 
-		iter = pool_iter_new( triggers );
-		for(
-			t = pool_iter_next( iter );
-			t;
-			t = pool_iter_next( iter )
-		)	{
-			puts( t->s );
+	if (list_triggers) {
+		for (uint32_t i = 0; i < triggers.count; ++i) {
+			puts(triggers.rules[i].pattern);
 		}
-		pool_iter_free( &iter );
 	}
-	/* Redirect stdout if asked					 */
-	if( ofile )	{
-		if( freopen( ofile, "wt", stdout ) != stdout )	{
-			fprintf(
-				stderr,
-				"%s: cannot redirect output to \"%s\".\n",
-				me,
-				ofile
-			);
+
+	/* Compile multi-pattern Aho-Corasick DFAs and regexes */
+	triggers.need_spans = (int)colorize;
+	ruleset_compile(&triggers);
+	ruleset_compile(&ignores);
+
+	if (ofile) {
+		if (freopen(ofile, "w", stdout) != stdout) {
+			fprintf(stderr, "%s: cannot redirect output to \"%s\".\n", me, ofile);
 			exit(1);
 		}
 	}
-	/* Record the command line					 */
-	if( mark_entries )	{
-		introspect( argc, argv );
-		printf( "\n" );
+
+	if (mark_entries) {
+		introspect(argc, argv);
+		printf("\n");
 	}
-	/* Here we go							 */
-	if( optind < argc )	{
-		/* Named files						 */
-		while( optind < argc )	{
-			optarg = argv[ optind++ ];
-			if( !strcmp( optarg, "-" ) )	{
-				process( stdin );
-			} else	{
-				do_file( optarg );
+
+	/* Collect input file list */
+	const char **files = NULL;
+	char **owned_files = NULL;
+	size_t nfiles = 0;
+
+	if (optind < argc) {
+		nfiles = (size_t)(argc - optind);
+		files = xmalloc(nfiles * sizeof(const char *));
+		for (size_t i = 0; i < nfiles; ++i) {
+			files[i] = argv[optind + (int)i];
+		}
+	} else {
+		static const char vdir[] = "/var/log";
+		struct dirent **namelist = NULL;
+		int nf = scandir(vdir, &namelist, only_messages, versionsort);
+		if (nf == -1) {
+			perror(vdir);
+			exit(1);
+		}
+		nfiles = (size_t)nf;
+		files = xmalloc((nfiles ? nfiles : 1) * sizeof(const char *));
+		owned_files = xmalloc((nfiles ? nfiles : 1) * sizeof(char *));
+		for (size_t i = 0; i < nfiles; ++i) {
+			char path[PATH_MAX];
+			snprintf(path, sizeof(path), "%s/%s", vdir, namelist[i]->d_name);
+			owned_files[i] = xstrdup(path);
+			files[i] = owned_files[i];
+			free(namelist[i]);
+		}
+		free(namelist);
+	}
+
+	/* Process files (in parallel when multiple non-stdin files exist) */
+	file_result_t *results = calloc(nfiles ? nfiles : 1, sizeof(file_result_t));
+	if (!results) {
+		perror("out of memory");
+		abort();
+	}
+	int has_stdin = 0;
+	for (size_t i = 0; i < nfiles; ++i) {
+		results[i].filename = files[i];
+		results[i].file_index = i;
+		if (strcmp(files[i], "-") == 0) {
+			has_stdin = 1;
+		}
+	}
+
+	if (nfiles <= 1 || has_stdin) {
+		for (size_t i = 0; i < nfiles; ++i) {
+			process_one_file(&results[i]);
+		}
+	} else {
+		long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+		size_t nworkers = (ncpu > 1) ? (size_t)ncpu : 1;
+		if (nworkers > nfiles) {
+			nworkers = nfiles;
+		}
+		worker_ctx_t ctx;
+		ctx.results = results;
+		ctx.nfiles = nfiles;
+		atomic_init(&ctx.next_idx, 0);
+
+		pthread_t *threads = xmalloc(nworkers * sizeof(pthread_t));
+		for (size_t w = 0; w < nworkers; ++w) {
+			if (pthread_create(&threads[w], NULL, worker_main, &ctx) != 0) {
+				perror("pthread_create");
+				abort();
 			}
 		}
-	} else	{
-		/* Nothing specified, read "/var/log/messages*"		 */
-		static char const	vdir[] = "/var/log";
-		int			nfiles;
-		struct dirent * *	namelist;
-		int			i;
-
-		nfiles = scandir(
-			vdir,
-			&namelist,
-			only_messages,
-			versionsort
-		);
-		if( nfiles == -1)	{
-			perror( vdir );
-			abort();
+		for (size_t w = 0; w < nworkers; ++w) {
+			pthread_join(threads[w], NULL);
 		}
-		xprintf( 1, "%d message files", nfiles );
-		for( i = 0; i < nfiles; ++i )	{
-			struct dirent *	de = namelist[i];
+		free(threads);
+	}
 
-			xprintf( 2, "%s", de->d_name );
-			if( !strncmp( de->d_name, "messages", 8 ) ) {
-				char	path[ PATH_MAX ];
-				snprintf(
-					path,
-					sizeof( path ),
-					"%s/%s",
-					vdir,
-					de->d_name
-				);
-				do_file( path );
-			}
-			free( namelist[i] );
-		}
-		free( namelist );
+	/* Merge host tables and K-way merge entries */
+	host_table_t global_hosts;
+	host_table_init(&global_hosts);
+	size_t nentries = 0;
+	entry_t **flat_entries = merge_results(results, nfiles, &global_hosts, &nentries);
+
+	/* Stanza post-processing on sorted entries */
+	if (mark_entries) {
+		post_process(flat_entries, nentries, global_hosts.count, (int)colorize);
 	}
-	/* Sort retained entries					 */
-	flatten_and_sort_entries();
-	/* Post-processing phase					 */
-	if( mark_entries )	{
-#if	SHOW_IGNORED
-		announce_ignored();
-#endif	/* SHOW_IGNORED */
-		post_process();
-	}
-	/* Print results						 */
-	print_entries();
-	/* Dump matching rules if we want stats				 */
-	if( want_dump )	{
+
+	/* Emit results */
+	print_entries(flat_entries, nentries, &global_hosts);
+
+	if (want_dump) {
 		dump_rules();
-	};
-	/* Want stats?							 */
-	if( do_stats )	{
-		static char const	fmt[] = "%15lu %s.\n";
-
-		fprintf( stderr, fmt, log_stats.read,		"entries read" );
-		fprintf( stderr, fmt, log_stats.poorly_formed,	"poorly-formed entries" );
-		fprintf( stderr, fmt, log_stats.unvetted,	"unvetted line" );
-		fprintf( stderr, fmt, log_stats.outside_window,	"outside consideration window" );
-		fprintf( stderr, fmt, log_stats.dropped,	"entries dropped" );
-		fprintf( stderr, fmt, log_stats.flattened,	"entries kept" );
-		fprintf( stderr, fmt, log_stats.output,		"entries output" );
 	}
-	/* Get out of Dodge						 */
-	return( nonfatal ? 1 : 0 );
+
+	if (do_stats) {
+		static const char fmt[] = "%15lu %s.\n";
+		fprintf(stderr, fmt, log_stats.read,           "entries read");
+		fprintf(stderr, fmt, log_stats.poorly_formed,  "poorly-formed entries");
+		fprintf(stderr, fmt, log_stats.unvetted,       "unvetted line");
+		fprintf(stderr, fmt, log_stats.outside_window, "outside consideration window");
+		fprintf(stderr, fmt, log_stats.dropped,        "entries dropped");
+		fprintf(stderr, fmt, log_stats.flattened,      "entries kept");
+		fprintf(stderr, fmt, log_stats.output,         "entries output");
+	}
+
+	/* Clean teardown */
+	free(flat_entries);
+	for (size_t i = 0; i < nfiles; ++i) {
+		free(results[i].entries);
+		arena_destroy(&results[i].arena);
+	}
+	free(results);
+	if (owned_files) {
+		for (size_t i = 0; i < nfiles; ++i) {
+			free(owned_files[i]);
+		}
+		free(owned_files);
+	}
+	free(files);
+	host_table_destroy(&global_hosts);
+	stanza_destroy();
+	ruleset_destroy(&triggers);
+	ruleset_destroy(&ignores);
+
+	return nonfatal ? 1 : 0;
 }

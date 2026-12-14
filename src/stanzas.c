@@ -1,271 +1,189 @@
-#include <sys/types.h>
-#include <vlm-tool.h>
-#include <x-funcs.h>
-#include <xprintf.h>
-#include <utils.h>
+#include "stanzas.h"
+#include "xprintf.h"
 
-#include <stanzas.h>
+#include <stddef.h>
+#include <stdlib.h>
 
-/*
- *------------------------------------------------------------------------
- * Oops message highlighting
- *------------------------------------------------------------------------
- */
-
-static	char *		oops_starters[] =	{
+static const char *const oops_starters[] = {
 	"---\\[ cut here \\]---",
 	NULL
 };
 
-static	char *		oops_items[] =	{
+static const char *const oops_items[] = {
 	"---\\[ end trace .* \\]---",
 	NULL
 };
 
-static	stanza_t	oops_stanza =	{
-	.name	  = "oops",
+static stanza_t oops_stanza = {
+	.name     = "oops",
 	.starters = oops_starters,
-	.items	  = oops_items,
-	.flags	  = (STANZA_STOP|STANZA_ISLAST),
+	.items    = oops_items,
+	.flags    = (STANZA_STOP | STANZA_ISLAST),
 	.budget   = 50
 };
 
-/*
- *------------------------------------------------------------------------
- * Kernel errors which show a stacktrace
- *------------------------------------------------------------------------
- */
-
-static	char *		trace_starters[] =	{
+static const char *const trace_starters[] = {
 	"unable to handle",
 	"call trace:",
 	"kobject_add failed for.*EXIST",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	char *		trace_items[] =	{
+static const char *const trace_items[] = {
 	"[[]<[0-9a-fA-F]*>[]](.*)?",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	stanza_t	trace_stanza =	{
-	.name	  = "trace",
+static stanza_t trace_stanza = {
+	.name     = "trace",
 	.starters = trace_starters,
-	.items	  = trace_items,
-	.flags	  = STANZA_CONT,
+	.items    = trace_items,
+	.flags    = STANZA_CONT,
 	.budget   = 50
 };
 
-/*
- *------------------------------------------------------------------------
- * Kernel errors which show memory information
- *------------------------------------------------------------------------
- */
-
-static	char *		mem_starters[] =	{
+static const char *const mem_starters[] = {
 	"^kernel: Mem-Info:",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	char *		mem_items[] =	{
+static const char *const mem_items[] = {
 	".*pages non-shared",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	stanza_t	mem_stanza =	{
-	.name	  = "meminfo",
+static stanza_t mem_stanza = {
+	.name     = "meminfo",
 	.starters = mem_starters,
-	.items	  = mem_items,
-	.flags	  = (STANZA_STOP|STANZA_ISLAST),
+	.items    = mem_items,
+	.flags    = (STANZA_STOP | STANZA_ISLAST),
 	.budget   = 200
 };
 
-/*
- *------------------------------------------------------------------------
- * Task-related messages
- *------------------------------------------------------------------------
- */
-
-static	char *		task_starters[] =	{
+static const char *const task_starters[] = {
 	"INFO: task.*blocked for more than",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	char *		task_items[] =	{
-	".*",				/* Highlight the entire line	 */
-	NULL				/* Must be last			 */
+static const char *const task_items[] = {
+	".*",
+	NULL
 };
 
-static	stanza_t	task_stanza =	{
-	.name	  = "task",
+static stanza_t task_stanza = {
+	.name     = "task",
 	.starters = task_starters,
-	.items	  = task_items,
-	.flags	  = STANZA_CONT,
+	.items    = task_items,
+	.flags    = STANZA_CONT,
 	.budget   = 2
 };
 
-/*
- *------------------------------------------------------------------------
- * PVM-related messages
- *------------------------------------------------------------------------
- */
-
-static	char *		pvm_starters[] =	{
+static const char *const pvm_starters[] = {
 	"You might have to change the root device.*",
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	char *		pvm_items[] =	{
-	".*",				/* Highlight the entire line	 */
-	NULL				/* Must be last			 */
+static const char *const pvm_items[] = {
+	".*",
+	NULL
 };
 
-static	stanza_t	pvm_stanza =	{
-	.name	  = "pvm",
+static stanza_t pvm_stanza = {
+	.name     = "pvm",
 	.starters = pvm_starters,
-	.items	  = pvm_items,
-	.flags	  = STANZA_CONT,
-	.budget   = 3			/* No ender; programmer's trick	 */
+	.items    = pvm_items,
+	.flags    = STANZA_CONT,
+	.budget   = 3
 };
 
-/*
- *------------------------------------------------------------------------
- * Table of stanzas we will highlight
- *------------------------------------------------------------------------
- */
-
-stanza_t *	stanzas[] = {
+static stanza_t *stanzas[] = {
 	&oops_stanza,
 	&trace_stanza,
 	&mem_stanza,
 	&task_stanza,
 	&pvm_stanza,
-	NULL				/* Must be last			 */
+	NULL
 };
 
-static	void
-stanza_setup_pool(
-	char * *		list,	/* Null-terminated string list	 */
-	pool_t * *		pp	/* Where pool pointer is kept	 */
-)
-{
-	size_t			qty;
-	size_t			i;
-
-	/* Count length of string list					 */
-	for( qty = 0; list[ qty ]; ++qty )	{
-		/* NOTHING						 */
-	}
-	/* Allocate pool of exact length				 */
-	*pp = pool_new( sizeof( trigger_t ), NULL, NULL );
-	/* Fill in list of rules					 */
-	for( i = 0; i < qty; ++i )	{
-		trigger_t * const	t = pool_alloc( *pp );
-
-		trigger_compile( list[i], t );
-	}
-}
-
-static	void
-stanza_setup_one(
-	stanza_t * const	stanza
-)
-{
-	xprintf( 1, "processing starters for '%s'", stanza->name );
-	stanza_setup_pool( stanza->starters, &(stanza->starter_pool) );
-	xprintf( 1, "processing items for '%s'", stanza->name );
-	stanza_setup_pool( stanza->items, &(stanza->item_pool) );
-}
-
-/*
- *------------------------------------------------------------------------
- * stanza_setup: prepare all known stanzas for use
- *------------------------------------------------------------------------
- */
+/* Combined starter ruleset across all stanzas for single-pass matching */
+static ruleset_t all_starters_rs;
+static stanza_t **starter_to_stanza;
+static uint32_t starter_map_cap;
+static int stanzas_initialized;
 
 void
-stanza_setup(
-	void
-)
+stanza_setup(int need_spans)
 {
-	stanza_t * *		stp;
-
-	for( stp = stanzas; *stp; ++stp )	{
-		xprintf( 1, "Compiling starters for '%s'", (*stp)->name );
-		stanza_setup_one( (*stp) );
+	if (stanzas_initialized) {
+		return;
 	}
+	stanzas_initialized = 1;
+
+	ruleset_init(&all_starters_rs, need_spans);
+	starter_map_cap = 16;
+	starter_to_stanza = malloc(starter_map_cap * sizeof(stanza_t *));
+	if (!starter_to_stanza) {
+		abort();
+	}
+
+	for (stanza_t **stp = stanzas; *stp; ++stp) {
+		stanza_t *s = *stp;
+		xprintf(1, "Compiling stanza '%s'", s->name);
+		for (size_t i = 0; s->starters[i]; ++i) {
+			uint32_t idx = ruleset_add(&all_starters_rs, s->starters[i], 0);
+			if (idx >= starter_map_cap) {
+				starter_map_cap *= 2;
+				starter_to_stanza = realloc(starter_to_stanza, starter_map_cap * sizeof(stanza_t *));
+				if (!starter_to_stanza) {
+					abort();
+				}
+			}
+			starter_to_stanza[idx] = s;
+		}
+		ruleset_init(&s->item_rs, need_spans);
+		for (size_t i = 0; s->items[i]; ++i) {
+			ruleset_add(&s->item_rs, s->items[i], 0);
+		}
+		ruleset_compile(&s->item_rs);
+	}
+	ruleset_compile(&all_starters_rs);
 }
 
-/*
- *------------------------------------------------------------------------
- * stanza_search_one: scan stanza for matching rule, else NULL
- *------------------------------------------------------------------------
- */
-
-stanza_t *
-stanza_search_one(
-	stanza_t *		stanza,	/* Where to search		 */
-	entry_t *		e,	/* Candidate to match		 */
-	int const		begin	/* Search starters if true	 */
-)
+void
+stanza_destroy(void)
 {
-	stanza_t *		retval;
-
-	retval = NULL;
-	do	{
-		pool_t * const	pool =
-			begin ? stanza->starter_pool : stanza->item_pool;
-		pool_iter_t *	iter;
-		trigger_t *	t;
-
-		iter = pool_iter_new( pool );
-		for(
-			t = pool_iter_next( iter );
-			t;
-			t = pool_iter_next( iter )
-		)	{
-			if(trigger_match( e->resid, t, NULL )){
-				xprintf(
-					2,
-					"matched '%s' by '%s'.",
-					t->s,
-					e->resid
-				);
-				e->trigger = t;
-				retval = stanza;
-				break;
-			}
-		}
-		pool_iter_free( &iter );
-	} while( 0 );
-	return( retval );
+	if (!stanzas_initialized) {
+		return;
+	}
+	ruleset_destroy(&all_starters_rs);
+	free(starter_to_stanza);
+	starter_to_stanza = NULL;
+	for (stanza_t **stp = stanzas; *stp; ++stp) {
+		ruleset_destroy(&(*stp)->item_rs);
+	}
+	stanzas_initialized = 0;
 }
 
-/*
- *------------------------------------------------------------------------
- * stanza_search_all: locate stanza with matching rule, else NULL
- *------------------------------------------------------------------------
- */
-
 stanza_t *
-stanza_search_starters(
-	entry_t *		e	/* Candidate to match		 */
-)
+stanza_match_starter(entry_t *e)
 {
-	stanza_t *		retval;
+	uint32_t idx = ruleset_match(&all_starters_rs, e->resid, e->resid_len);
+	if (idx != UINT32_MAX) {
+		e->trigger_rs = &all_starters_rs;
+		e->trigger_idx = idx;
+		return starter_to_stanza[idx];
+	}
+	return NULL;
+}
 
-	retval = NULL;
-	do	{
-		stanza_t *	s;
-		stanza_t * *	stp;
-
-		for( stp = stanzas; *stp; ++stp )	{
-			s = stanza_search_one( *stp, e, 1 );
-			if( s )	{
-				retval = s;
-				break;
-			}
-		}
-	} while( 0 );
-	return( retval );
+int
+stanza_match_item(stanza_t *stanza, entry_t *e)
+{
+	uint32_t idx = ruleset_match(&stanza->item_rs, e->resid, e->resid_len);
+	if (idx != UINT32_MAX) {
+		e->trigger_rs = &stanza->item_rs;
+		e->trigger_idx = idx;
+		return 1;
+	}
+	return 0;
 }

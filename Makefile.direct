@@ -1,0 +1,22 @@
+CC      ?= gcc
+CFLAGS  ?= -std=gnu11 -O3 -march=native -Wall -Wextra -Werror -DVERSION=\"2.3.0-c\" -Isrc
+LDFLAGS ?= -pthread
+
+ZLIB_CFLAGS := $(shell pkg-config --cflags zlib 2>/dev/null)
+ZLIB_LIBS   := $(shell pkg-config --libs zlib 2>/dev/null)
+ifneq ($(strip $(ZLIB_LIBS)),)
+  CFLAGS  += -DHAVE_ZLIB $(ZLIB_CFLAGS)
+  LDFLAGS += $(ZLIB_LIBS)
+endif
+
+SRCS = src/ac.c src/arena.c src/builtins.c src/decompress.c src/hosts.c \
+       src/post-process.c src/stanzas.c src/timeparse.c src/vlm-tool.c  \
+       src/xprintf.c
+
+vlm-tool: $(SRCS)
+	$(CC) $(CFLAGS) -o $@ $(SRCS) $(LDFLAGS)
+
+clean:
+	rm -f vlm-tool
+
+.PHONY: clean

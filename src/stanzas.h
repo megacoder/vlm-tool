@@ -1,27 +1,30 @@
-#ifndef	_STANZAS_H
-#define	_STANZAS_H
-#include <sys/types.h>
-#include <unistd.h>
+#ifndef _STANZAS_H
+#define _STANZAS_H
+
 #include <stdint.h>
+#include "ac.h"
+#include "vlm-tool.h"
 
-#include <vlm-tool.h>
+#define STANZA_CONT   (0U << 0) /* Rule match extends stanza */
+#define STANZA_STOP   (1U << 0) /* Rule match ends stanza */
+#define STANZA_ISLAST (1U << 1) /* Mark stop line of stanza */
 
-typedef	struct	stanza_s	{
-	char const *	name;		/* Name of the stanza		 */
-	char * *	starters;	/* Rules to begin a region	 */
-	char * *	items;		/* Body rules for the region	 */
-	uint16_t	flags;		/* Flags			 */
-#define	STANZA_CONT	(0U<<0)		/* Rule match extends stanza	 */
-#define	STANZA_STOP	(1U<<0)		/* Rule match ends stanza	 */
-#define	STANZA_ISLAST	(1U<<1)		/* Mark stop line of stanza	 */
-	uint16_t	budget;		/* Region ends after line qty	 */
-	/* Keep overhead stuff below, so we don't bork the inits later	 */
-	pool_t *	starter_pool;	/* Pool of stanza start rules	 */
-	pool_t *	item_pool;	/* Pool of stanza body rules	 */
+typedef struct stanza_s {
+	const char *name;
+	const char *const *starters;
+	const char *const *items;
+	uint16_t flags;
+	uint16_t budget;
+	ruleset_t item_rs;
 } stanza_t;
 
-void		stanza_setup( void );
-stanza_t *	stanza_search_one( stanza_t *, entry_t *, int );
-stanza_t *	stanza_search_starters( entry_t * );
+void stanza_setup(int need_spans);
+void stanza_destroy(void);
 
-#endif	/* _STANZAS_H */
+/* Match against all stanza starters in a single pass. */
+stanza_t *stanza_match_starter(entry_t *e);
+
+/* Match against a specific stanza's item/ender rules. Returns 1 if matched. */
+int stanza_match_item(stanza_t *stanza, entry_t *e);
+
+#endif /* _STANZAS_H */
