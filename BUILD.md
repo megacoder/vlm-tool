@@ -1,6 +1,6 @@
 # Building `vlm-tool` (Rust Branch)
 
-The Rust implementation uses pure-Rust crates (`regex`, `rayon`, `memmap2`, `memchr`, `flate2`, `bzip2-rs`, `chrono`)—no C compiler, autotools, or external compression libraries are required to build.
+The Rust implementation uses pure-Rust crates (`regex`, `regex-automata`, `memmap2`, `memchr`, `flate2`, `bzip2-rs`, `chrono`)—no C compiler, autotools, or external compression libraries are required to build.
 
 ## Prerequisites
 

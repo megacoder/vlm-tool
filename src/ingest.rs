@@ -1,16 +1,17 @@
 use crate::cli::Config;
-use crate::matcher::RuleSet;
+use crate::matcher::{MatchScratch, RuleSet};
 use crate::timeparse::{TimeCache, TimeKind};
 use bzip2_rs::DecoderReader as Bz2Decoder;
 use flate2::read::MultiGzDecoder;
 use memchr::memchr_iter;
 use memmap2::Mmap;
-use rayon::prelude::*;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TriggerRef {
@@ -116,6 +117,8 @@ fn process_line(
     cfg: &Config,
     triggers: &RuleSet,
     ignores: &RuleSet,
+    trig_scratch: &mut MatchScratch,
+    ign_scratch: &mut MatchScratch,
     fr: &mut FileResult,
     tc: &mut TimeCache,
     fn_str: &str,
@@ -177,7 +180,7 @@ fn process_line(
     let resid_off = if p < line.len() { p + 1 } else { p };
     let resid = &line[resid_off..];
 
-    if !ignores.rules.is_empty() && ignores.match_first(resid).is_some() {
+    if !ignores.rules.is_empty() && ignores.is_match_with(ign_scratch, resid) {
         fr.stats.dropped += 1;
         return;
     }
@@ -185,7 +188,7 @@ fn process_line(
     let mut fired = TriggerRef::None;
     let mut keep = cfg.mark_entries;
     if !triggers.rules.is_empty()
-        && let Some(idx) = triggers.match_first(resid)
+        && let Some(idx) = triggers.match_first_with(trig_scratch, resid)
     {
         fr.trigger_hits[idx] += 1;
         fired = TriggerRef::Main(idx as u32);
@@ -209,10 +212,13 @@ fn process_line(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn process_reader<R: Read>(
     cfg: &Config,
     triggers: &RuleSet,
     ignores: &RuleSet,
+    trig_scratch: &mut MatchScratch,
+    ign_scratch: &mut MatchScratch,
     fr: &mut FileResult,
     fn_str: &str,
     file_index: u32,
@@ -229,7 +235,19 @@ fn process_reader<R: Read>(
             Ok(0) => break,
             Ok(_) => {
                 lineno += 1;
-                process_line(cfg, triggers, ignores, fr, &mut tc, fn_str, file_index, lineno, &buf);
+                process_line(
+                    cfg,
+                    triggers,
+                    ignores,
+                    trig_scratch,
+                    ign_scratch,
+                    fr,
+                    &mut tc,
+                    fn_str,
+                    file_index,
+                    lineno,
+                    &buf,
+                );
             }
             Err(e) => {
                 eprintln!("{}: File \"{fn_str}\", line {lineno}: read error; {e}.", cfg.me);
@@ -245,6 +263,8 @@ fn process_exec_decompressor(
     cfg: &Config,
     triggers: &RuleSet,
     ignores: &RuleSet,
+    trig_scratch: &mut MatchScratch,
+    ign_scratch: &mut MatchScratch,
     fr: &mut FileResult,
     path: &str,
     file_index: u32,
@@ -271,7 +291,17 @@ fn process_exec_decompressor(
     };
 
     if let Some(stdout) = child.stdout.take() {
-        process_reader(cfg, triggers, ignores, fr, path, file_index, stdout);
+        process_reader(
+            cfg,
+            triggers,
+            ignores,
+            trig_scratch,
+            ign_scratch,
+            fr,
+            path,
+            file_index,
+            stdout,
+        );
     }
 
     match child.wait() {
@@ -287,10 +317,13 @@ fn process_exec_decompressor(
     }
 }
 
-pub fn process_one_file(
+#[allow(clippy::too_many_arguments)]
+fn process_one_file_with(
     cfg: &Config,
     triggers: &RuleSet,
     ignores: &RuleSet,
+    trig_scratch: &mut MatchScratch,
+    ign_scratch: &mut MatchScratch,
     path: &str,
     file_index: u32,
 ) -> FileResult {
@@ -306,7 +339,17 @@ pub fn process_one_file(
     if path == "-" {
         let stdin = io::stdin();
         let locked = stdin.lock();
-        process_reader(cfg, triggers, ignores, &mut fr, path, file_index, locked);
+        process_reader(
+            cfg,
+            triggers,
+            ignores,
+            trig_scratch,
+            ign_scratch,
+            &mut fr,
+            path,
+            file_index,
+            locked,
+        );
         return fr;
     }
 
@@ -320,7 +363,17 @@ pub fn process_one_file(
             Ok(f) => {
                 let br = BufReader::with_capacity(128 * 1024, f);
                 let dec = MultiGzDecoder::new(br);
-                process_reader(cfg, triggers, ignores, &mut fr, path, file_index, dec);
+                process_reader(
+                    cfg,
+                    triggers,
+                    ignores,
+                    trig_scratch,
+                    ign_scratch,
+                    &mut fr,
+                    path,
+                    file_index,
+                    dec,
+                );
             }
             Err(e) => {
                 eprintln!("{}: File \"{path}\", line 0: could not open file; {e}.", cfg.me);
@@ -331,7 +384,17 @@ pub fn process_one_file(
             Ok(f) => {
                 let br = BufReader::with_capacity(128 * 1024, f);
                 let dec = Bz2Decoder::new(br);
-                process_reader(cfg, triggers, ignores, &mut fr, path, file_index, dec);
+                process_reader(
+                    cfg,
+                    triggers,
+                    ignores,
+                    trig_scratch,
+                    ign_scratch,
+                    &mut fr,
+                    path,
+                    file_index,
+                    dec,
+                );
             }
             Err(e) => {
                 eprintln!("{}: File \"{path}\", line 0: could not open file; {e}.", cfg.me);
@@ -339,10 +402,32 @@ pub fn process_one_file(
             }
         },
         "xz" => {
-            process_exec_decompressor(cfg, triggers, ignores, &mut fr, path, file_index, "xzcat", &["--", path]);
+            process_exec_decompressor(
+                cfg,
+                triggers,
+                ignores,
+                trig_scratch,
+                ign_scratch,
+                &mut fr,
+                path,
+                file_index,
+                "xzcat",
+                &["--", path],
+            );
         }
         "Z" => {
-            process_exec_decompressor(cfg, triggers, ignores, &mut fr, path, file_index, "zcat", &[path]);
+            process_exec_decompressor(
+                cfg,
+                triggers,
+                ignores,
+                trig_scratch,
+                ign_scratch,
+                &mut fr,
+                path,
+                file_index,
+                "zcat",
+                &[path],
+            );
         }
         _ => match File::open(path) {
             Ok(f) => {
@@ -361,6 +446,8 @@ pub fn process_one_file(
                                 cfg,
                                 triggers,
                                 ignores,
+                                trig_scratch,
+                                ign_scratch,
                                 &mut fr,
                                 &mut tc,
                                 path,
@@ -376,6 +463,8 @@ pub fn process_one_file(
                                 cfg,
                                 triggers,
                                 ignores,
+                                trig_scratch,
+                                ign_scratch,
                                 &mut fr,
                                 &mut tc,
                                 path,
@@ -387,7 +476,17 @@ pub fn process_one_file(
                         return fr;
                     }
                 }
-                process_reader(cfg, triggers, ignores, &mut fr, path, file_index, f);
+                process_reader(
+                    cfg,
+                    triggers,
+                    ignores,
+                    trig_scratch,
+                    ign_scratch,
+                    &mut fr,
+                    path,
+                    file_index,
+                    f,
+                );
             }
             Err(e) => {
                 eprintln!("{}: File \"{path}\", line 0: could not open file; {e}.", cfg.me);
@@ -407,16 +506,80 @@ pub fn ingest_files(
 ) -> Vec<FileResult> {
     let has_stdin = files.iter().any(|f| f == "-");
     if files.len() <= 1 || has_stdin {
-        files
+        let mut trig_scratch = triggers.new_scratch();
+        let mut ign_scratch = ignores.new_scratch();
+        return files
             .iter()
             .enumerate()
-            .map(|(i, path)| process_one_file(cfg, triggers, ignores, path, i as u32))
-            .collect()
-    } else {
-        files
-            .par_iter()
-            .enumerate()
-            .map(|(i, path)| process_one_file(cfg, triggers, ignores, path, i as u32))
-            .collect()
+            .map(|(i, path)| {
+                process_one_file_with(
+                    cfg,
+                    triggers,
+                    ignores,
+                    &mut trig_scratch,
+                    &mut ign_scratch,
+                    path,
+                    i as u32,
+                )
+            })
+            .collect();
     }
+
+    let ncpu = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    let workers = files.len().min(ncpu).max(1);
+    let next_idx = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<FileResult>>> =
+        (0..files.len()).map(|_| std::sync::Mutex::new(None)).collect();
+
+    thread::scope(|s| {
+        // Spawn (workers - 1) background threads; main thread works as worker 0.
+        for _ in 1..workers {
+            s.spawn(|| {
+                let mut trig_scratch = triggers.new_scratch();
+                let mut ign_scratch = ignores.new_scratch();
+                loop {
+                    let i = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if i >= files.len() {
+                        break;
+                    }
+                    let fr = process_one_file_with(
+                        cfg,
+                        triggers,
+                        ignores,
+                        &mut trig_scratch,
+                        &mut ign_scratch,
+                        &files[i],
+                        i as u32,
+                    );
+                    *slots[i].lock().unwrap() = Some(fr);
+                }
+            });
+        }
+
+        let mut trig_scratch = triggers.new_scratch();
+        let mut ign_scratch = ignores.new_scratch();
+        loop {
+            let i = next_idx.fetch_add(1, Ordering::Relaxed);
+            if i >= files.len() {
+                break;
+            }
+            let fr = process_one_file_with(
+                cfg,
+                triggers,
+                ignores,
+                &mut trig_scratch,
+                &mut ign_scratch,
+                &files[i],
+                i as u32,
+            );
+            *slots[i].lock().unwrap() = Some(fr);
+        }
+    });
+
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap().unwrap())
+        .collect()
 }

@@ -192,7 +192,7 @@ pub fn parse_cli(args: Vec<String>) -> (Config, u32) {
                 b's' => cfg.do_stats += 1,
                 b't' => cfg.thumb = optarg.unwrap(),
                 b'v' => {
-                    println!("{} {} (RegexSet+rayon+mmap+flate2/bzip2)", cfg.me, VERSION);
+                    println!("{} {} (regex-automata+scoped-threads+mmap+flate2/bzip2)", cfg.me, VERSION);
                     process::exit(0);
                 }
                 b'w' => cfg.about = optarg,

@@ -10,8 +10,8 @@ chrono = { version = "0.4", default-features = false, features = ["clock", "std"
 flate2 = "1"
 memchr = "2"
 memmap2 = "0.9"
-rayon = "1"
 regex = "1"
+regex-automata = { version = "0.4", default-features = false, features = ["meta", "syntax", "perf"] }
 
 [profile.release]
 opt-level = 3

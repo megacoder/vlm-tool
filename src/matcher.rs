@@ -1,27 +1,31 @@
-use regex::bytes::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
+use regex::bytes::{Regex, RegexBuilder};
+use regex_automata::meta::{Builder as MetaBuilder, Cache, Config as MetaConfig, Regex as MetaRegex};
+use regex_automata::nfa::thompson::WhichCaptures;
+use regex_automata::util::syntax;
+use regex_automata::{Input, PatternSet};
 use std::process;
 
 /// Convert POSIX ERE single-char bracket idioms (`[[]`, `[]]`) into syntax
-/// accepted by the Rust `regex` crate.
+/// accepted by the Rust `regex` / `regex-automata` crates while preserving UTF-8.
 pub fn normalize_ere(pat: &str) -> String {
     let bytes = pat.as_bytes();
-    let mut out = String::with_capacity(pat.len());
+    let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
         if i + 2 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b']' && bytes[i + 2] == b']' {
-            out.push_str(r"\]");
+            out.extend_from_slice(br"\]");
             i += 3;
             continue;
         }
         if i + 2 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[' && bytes[i + 2] == b']' {
-            out.push_str(r"\[");
+            out.extend_from_slice(br"\[");
             i += 3;
             continue;
         }
-        out.push(bytes[i] as char);
+        out.push(bytes[i]);
         i += 1;
     }
-    out
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 fn is_pure_ascii_literal(pat: &str) -> bool {
@@ -56,9 +60,15 @@ pub struct Rule {
     span_re: Option<Regex>,
 }
 
+/// Reusable per-thread scratch space for lock-free, zero-allocation matching.
+pub struct MatchScratch {
+    cache: Option<Cache>,
+    patset: PatternSet,
+}
+
 pub struct RuleSet {
     pub rules: Vec<Rule>,
-    set: Option<RegexSet>,
+    meta: Option<MetaRegex>,
     need_spans: bool,
 }
 
@@ -66,7 +76,7 @@ impl RuleSet {
     pub fn new(need_spans: bool) -> Self {
         Self {
             rules: Vec::new(),
-            set: None,
+            meta: None,
             need_spans,
         }
     }
@@ -88,7 +98,7 @@ impl RuleSet {
 
     pub fn compile(&mut self) {
         if self.rules.is_empty() {
-            self.set = None;
+            self.meta = None;
             return;
         }
 
@@ -98,15 +108,20 @@ impl RuleSet {
             .map(|r| normalize_ere(&r.pattern))
             .collect();
 
-        let set = RegexSetBuilder::new(&normalized)
-            .case_insensitive(true)
-            .unicode(false)
-            .build()
+        let meta = MetaBuilder::new()
+            .configure(MetaConfig::new().which_captures(WhichCaptures::None))
+            .syntax(
+                syntax::Config::new()
+                    .case_insensitive(true)
+                    .unicode(false)
+                    .utf8(false),
+            )
+            .build_many(&normalized)
             .unwrap_or_else(|e| {
                 eprintln!("vlm-tool: failed to compile regex set: {e}");
                 process::exit(1);
             });
-        self.set = Some(set);
+        self.meta = Some(meta);
 
         if self.need_spans {
             for (rule, norm) in self.rules.iter_mut().zip(normalized.iter()) {
@@ -132,12 +147,41 @@ impl RuleSet {
         }
     }
 
-    /// Returns the lowest matching rule index (first-match-wins) in a single
-    /// multi-pattern SIMD/DFA pass.
+    /// Allocates reusable per-thread scratch space (`Cache` + `PatternSet`).
+    pub fn new_scratch(&self) -> MatchScratch {
+        let cache = self.meta.as_ref().map(|m| m.create_cache());
+        let patset = PatternSet::new(self.rules.len());
+        MatchScratch { cache, patset }
+    }
+
+    /// Returns `true` if any rule matches `text` without heap allocations or lock contention.
     #[inline]
+    pub fn is_match_with(&self, scratch: &mut MatchScratch, text: &[u8]) -> bool {
+        let Some(meta) = self.meta.as_ref() else {
+            return false;
+        };
+        let Some(cache) = scratch.cache.as_mut() else {
+            return false;
+        };
+        meta.is_match_with(cache, &Input::new(text))
+    }
+
+    /// Returns the lowest matching rule index (first-match-wins) using caller-owned
+    /// scratch space — zero heap allocations and zero cross-thread lock contention.
+    #[inline]
+    pub fn match_first_with(&self, scratch: &mut MatchScratch, text: &[u8]) -> Option<usize> {
+        let meta = self.meta.as_ref()?;
+        let cache = scratch.cache.as_mut()?;
+        scratch.patset.clear();
+        meta.which_overlapping_matches_with(cache, &Input::new(text), &mut scratch.patset);
+        scratch.patset.iter().next().map(|pid| pid.as_usize())
+    }
+
+    /// Convenience wrapper for single-shot callers and tests.
+    #[cfg(test)]
     pub fn match_first(&self, text: &[u8]) -> Option<usize> {
-        let set = self.set.as_ref()?;
-        set.matches(text).iter().next()
+        let mut scratch = self.new_scratch();
+        self.match_first_with(&mut scratch, text)
     }
 
     /// Locates the `[start, end)` byte span for a known matching rule index.

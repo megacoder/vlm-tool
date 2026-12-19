@@ -1,5 +1,5 @@
 use crate::ingest::{Entry, FileResult, TriggerRef};
-use crate::matcher::RuleSet;
+use crate::matcher::{MatchScratch, RuleSet};
 
 const STANZA_CONT: u16 = 0;
 const STANZA_STOP: u16 = 1 << 0;
@@ -89,6 +89,12 @@ impl StanzaEngine {
         let mut in_stanza: Vec<Option<usize>> = vec![None; num_hosts];
         let mut budget: Vec<u16> = vec![0; num_hosts];
         let mut began_trigger: Vec<TriggerRef> = vec![TriggerRef::None; num_hosts];
+        let mut starter_scratch: MatchScratch = self.all_starters.new_scratch();
+        let mut item_scratches: Vec<MatchScratch> = self
+            .stanzas
+            .iter()
+            .map(|st| st.item_rs.new_scratch())
+            .collect();
 
         for e in flat.iter_mut() {
             let hid = e.host_id as usize;
@@ -111,7 +117,9 @@ impl StanzaEngine {
                 }
 
                 if !stanza_ended {
-                    let matched = if let Some(r_idx) = st.item_rs.match_first(resid) {
+                    let matched = if let Some(r_idx) =
+                        st.item_rs.match_first_with(&mut item_scratches[s_idx], resid)
+                    {
                         e.trigger = TriggerRef::StanzaItem {
                             stanza_idx: s_idx as u16,
                             rule_idx: r_idx as u16,
@@ -139,7 +147,7 @@ impl StanzaEngine {
                 // Fall through to test whether this entry starts a new stanza
             }
 
-            if let Some(m_idx) = self.all_starters.match_first(resid) {
+            if let Some(m_idx) = self.all_starters.match_first_with(&mut starter_scratch, resid) {
                 let s_idx = self.starter_to_stanza[m_idx];
                 let trig = TriggerRef::StanzaStarter(m_idx as u32);
                 e.trigger = trig;
