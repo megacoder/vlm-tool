@@ -167,7 +167,11 @@ file_result_push(file_result_t *fr, const entry_t *e)
 }
 
 static void
-process_one_file(file_result_t *fr)
+process_one_file(
+	file_result_t *fr,
+	ruleset_worker_t *trig_w,
+	ruleset_worker_t *ign_w
+)
 {
 	arena_init(&fr->arena, 1024u * 1024u);
 	host_table_init(&fr->hosts);
@@ -257,7 +261,7 @@ process_one_file(file_result_t *fr)
 		size_t resid_len = (size_t)(end - resid);
 
 		/* Ignore check */
-		if (have_ignores && ruleset_match(&ignores, resid, resid_len) != UINT32_MAX) {
+		if (have_ignores && ruleset_match_worker(&ignores, ign_w, resid, resid_len) != UINT32_MAX) {
 			fr->stats.dropped += 1;
 			continue;
 		}
@@ -266,7 +270,7 @@ process_one_file(file_result_t *fr)
 		uint32_t fired_idx = UINT32_MAX;
 		int keep = (int)mark_entries;
 		if (have_triggers) {
-			fired_idx = ruleset_match(&triggers, resid, resid_len);
+			fired_idx = ruleset_match_worker(&triggers, trig_w, resid, resid_len);
 			if (fired_idx != UINT32_MAX) {
 				fr->trigger_hits[fired_idx] += 1;
 				keep = 1;
@@ -298,13 +302,21 @@ static void *
 worker_main(void *arg)
 {
 	worker_ctx_t *ctx = arg;
+	ruleset_worker_t trig_w;
+	ruleset_worker_t ign_w;
+	ruleset_worker_init(&trig_w, &triggers, 1);
+	ruleset_worker_init(&ign_w, &ignores, 1);
+
 	for (;;) {
 		size_t idx = atomic_fetch_add(&ctx->next_idx, 1);
 		if (idx >= ctx->nfiles) {
 			break;
 		}
-		process_one_file(&ctx->results[idx]);
+		process_one_file(&ctx->results[idx], &trig_w, &ign_w);
 	}
+
+	ruleset_worker_destroy(&trig_w);
+	ruleset_worker_destroy(&ign_w);
 	return NULL;
 }
 
@@ -1007,9 +1019,15 @@ main(int argc, char *argv[])
 	}
 
 	if (nfiles <= 1 || has_stdin) {
+		ruleset_worker_t trig_w;
+		ruleset_worker_t ign_w;
+		ruleset_worker_init(&trig_w, &triggers, 0);
+		ruleset_worker_init(&ign_w, &ignores, 0);
 		for (size_t i = 0; i < nfiles; ++i) {
-			process_one_file(&results[i]);
+			process_one_file(&results[i], &trig_w, &ign_w);
 		}
+		ruleset_worker_destroy(&trig_w);
+		ruleset_worker_destroy(&ign_w);
 	} else {
 		long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 		size_t nworkers = (ncpu > 1) ? (size_t)ncpu : 1;
@@ -1021,14 +1039,32 @@ main(int argc, char *argv[])
 		ctx.nfiles = nfiles;
 		atomic_init(&ctx.next_idx, 0);
 
-		pthread_t *threads = xmalloc(nworkers * sizeof(pthread_t));
-		for (size_t w = 0; w < nworkers; ++w) {
+		/* Main thread participates as worker 0 (reusing shared regex_t),
+		 * spawning only (nworkers - 1) additional pthreads. */
+		size_t extra = nworkers - 1;
+		pthread_t *threads = extra ? xmalloc(extra * sizeof(pthread_t)) : NULL;
+		for (size_t w = 0; w < extra; ++w) {
 			if (pthread_create(&threads[w], NULL, worker_main, &ctx) != 0) {
 				perror("pthread_create");
 				abort();
 			}
 		}
-		for (size_t w = 0; w < nworkers; ++w) {
+
+		ruleset_worker_t trig_w;
+		ruleset_worker_t ign_w;
+		ruleset_worker_init(&trig_w, &triggers, 0);
+		ruleset_worker_init(&ign_w, &ignores, 0);
+		for (;;) {
+			size_t idx = atomic_fetch_add(&ctx.next_idx, 1);
+			if (idx >= ctx.nfiles) {
+				break;
+			}
+			process_one_file(&ctx.results[idx], &trig_w, &ign_w);
+		}
+		ruleset_worker_destroy(&trig_w);
+		ruleset_worker_destroy(&ign_w);
+
+		for (size_t w = 0; w < extra; ++w) {
 			pthread_join(threads[w], NULL);
 		}
 		free(threads);

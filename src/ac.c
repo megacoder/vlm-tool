@@ -596,6 +596,133 @@ ruleset_compile(ruleset_t *rs)
 	rs->out_count = out_cnt;
 }
 
+void
+ruleset_worker_init(ruleset_worker_t *w, const ruleset_t *rs, int own_regexes)
+{
+	memset(w, 0, sizeof(*w));
+	w->rs = rs;
+	w->own_regexes = own_regexes;
+	if (rs->count == 0) {
+		return;
+	}
+	w->tested = ac_xcalloc(rs->count, sizeof(uint32_t));
+	if (own_regexes) {
+		w->re_nosub = ac_xcalloc(rs->count, sizeof(regex_t));
+		w->compiled = ac_xcalloc(rs->count, sizeof(uint8_t));
+	}
+}
+
+void
+ruleset_worker_destroy(ruleset_worker_t *w)
+{
+	if (!w || !w->rs) {
+		return;
+	}
+	if (w->own_regexes && w->re_nosub && w->compiled) {
+		for (uint32_t i = 0; i < w->rs->count; ++i) {
+			if (w->compiled[i]) {
+				regfree(&w->re_nosub[i]);
+			}
+		}
+	}
+	free(w->re_nosub);
+	free(w->compiled);
+	free(w->tested);
+	memset(w, 0, sizeof(*w));
+}
+
+static inline const regex_t *
+worker_get_re(const ruleset_t *rs, ruleset_worker_t *w, uint32_t ridx)
+{
+	if (!w || !w->own_regexes) {
+		return &rs->rules[ridx].re_nosub;
+	}
+	if (!w->compiled[ridx]) {
+		if (regcomp(&w->re_nosub[ridx], rs->rules[ridx].pattern,
+			    REG_EXTENDED | REG_ICASE | REG_NOSUB) != 0) {
+			perror("out of pattern memory");
+			abort();
+		}
+		w->compiled[ridx] = 1;
+	}
+	return &w->re_nosub[ridx];
+}
+
+uint32_t
+ruleset_match_worker(
+	const ruleset_t *rs,
+	ruleset_worker_t *w,
+	const char *text,
+	size_t len
+)
+{
+	if (rs->count == 0) {
+		return AC_NONE;
+	}
+
+	uint32_t best = AC_NONE;
+	uint32_t stamp = ++w->stamp;
+	if (stamp == 0) {
+		memset(w->tested, 0, rs->count * sizeof(uint32_t));
+		stamp = ++w->stamp;
+	}
+	uint32_t *tested = w->tested;
+
+	if (rs->num_states > 0) {
+		const uint8_t *cc = rs->char_class;
+		const uint32_t alpha = rs->alpha_size;
+		const uint32_t *trans = rs->trans;
+		const uint32_t *out_head = rs->out_head;
+		const ac_out_t *out_nodes = rs->out_nodes;
+		const unsigned char *p = (const unsigned char *)text;
+		uint32_t st = 0;
+
+		for (size_t i = 0; i < len; ++i) {
+			st = trans[(size_t)st * alpha + cc[p[i]]];
+			uint32_t oi = out_head[st];
+			if (oi != AC_NONE) {
+				do {
+					uint32_t ridx = out_nodes[oi].rule_idx;
+					if (ridx < best) {
+						const rule_t *r = &rs->rules[ridx];
+						if (r->kind == RULE_LITERAL) {
+							best = ridx;
+							if (best == 0) {
+								return 0;
+							}
+						} else if (tested[ridx] != stamp) {
+							tested[ridx] = stamp;
+							const regex_t *re = worker_get_re(rs, w, ridx);
+							if (regexec(re, text, 0, NULL, 0) == 0) {
+								best = ridx;
+								if (best == 0) {
+									return 0;
+								}
+							}
+						}
+					}
+					oi = out_nodes[oi].next;
+				} while (oi != AC_NONE);
+			}
+		}
+	}
+
+	/* Check any unanchorable fallback regexes with lower index than best */
+	for (uint32_t i = 0; i < rs->fallback_count; ++i) {
+		uint32_t ridx = rs->fallback_ids[i];
+		if (ridx >= best) {
+			break; /* fallback_ids is sorted ascending */
+		}
+		const regex_t *re = worker_get_re(rs, w, ridx);
+		if (regexec(re, text, 0, NULL, 0) == 0) {
+			best = ridx;
+			break;
+		}
+	}
+
+	return best;
+}
+
 uint32_t
 ruleset_match(const ruleset_t *rs, const char *text, size_t len)
 {

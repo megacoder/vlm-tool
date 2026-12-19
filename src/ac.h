@@ -51,8 +51,25 @@ typedef struct ruleset_s {
 	int compiled;
 } ruleset_t;
 
+/*
+ * Per-thread matcher scratch + lazy thread-private regex_t cache.
+ * Eliminates glibc regexec() internal dfa->lock futex contention across
+ * worker pthreads and avoids per-line tested-bitmap memset overhead.
+ */
+typedef struct ruleset_worker_s {
+	const ruleset_t *rs;
+	int own_regexes;
+	regex_t *re_nosub;
+	uint8_t *compiled;
+	uint32_t *tested;
+	uint32_t stamp;
+} ruleset_worker_t;
+
 void ruleset_init(ruleset_t *rs, int need_spans);
 void ruleset_destroy(ruleset_t *rs);
+
+void ruleset_worker_init(ruleset_worker_t *w, const ruleset_t *rs, int own_regexes);
+void ruleset_worker_destroy(ruleset_worker_t *w);
 
 /* Add a pattern to the ruleset (copy_str=1 duplicates pattern). */
 uint32_t ruleset_add(ruleset_t *rs, const char *pattern, int copy_str);
@@ -61,8 +78,18 @@ uint32_t ruleset_add(ruleset_t *rs, const char *pattern, int copy_str);
 void ruleset_compile(ruleset_t *rs);
 
 /*
- * Thread-safe match: returns the lowest matching rule index (first-match-wins),
- * or UINT32_MAX if no rule matches.
+ * Fast lock-free match using per-thread worker state: returns the lowest
+ * matching rule index (first-match-wins), or UINT32_MAX if no rule matches.
+ */
+uint32_t ruleset_match_worker(
+	const ruleset_t *rs,
+	ruleset_worker_t *w,
+	const char *text,
+	size_t len
+);
+
+/*
+ * Single-threaded / convenience match wrapper.
  */
 uint32_t ruleset_match(const ruleset_t *rs, const char *text, size_t len);
 
