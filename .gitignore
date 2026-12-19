@@ -71,8 +71,10 @@ m4/ltversion.m4
 m4/lt~obsolete.m4
 vlm-tool.1
 .deps
-Makefile
 vlm-tool
+build/
+tests/unit_tests
+target/
 vlm-tool.spec
 README
 README.html
